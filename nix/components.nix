@@ -11,7 +11,12 @@ in rec {
   desktop = go {
     pname = "alma-desktop";
     modRoot = "desktop-native";
-    vendorHash = "sha256-Nor9CPK2kI7hQo3SUEb0LFhdGyRon8HtAZYdA8POcs0=";
+    vendorHash = "sha256-VAM3RIzgMTpmXyFsFnMQcTwOqObdQ0AmfnzIXrIwgQ8=";
+    # Go vendors the local MyGo replacement too. A cached fixed output can
+    # otherwise silently omit changes to the native keyboard handler.
+    postBuild = ''
+      cmp third_party/mygo/internal/linux/surface.go vendor/github.com/egoist/mygo/internal/linux/surface.go
+    '';
     subPackages = [ "." ];
     doCheck = false;
     ldflags = [
