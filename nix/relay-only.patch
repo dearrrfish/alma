@@ -1,0 +1,1375 @@
+diff --git a/server-go/cmd/alma-server/main.go b/server-go/cmd/alma-server/main.go
+--- a/server-go/cmd/alma-server/main.go
++++ b/server-go/cmd/alma-server/main.go
+@@ -130,7 +130,10 @@ func parseArgs(argv []string) options {
+ 			}
+ 		case "--daemon":
+ 			o.daemon = true
+-		case "--no-e2e", "--new-code":
++		case "--no-e2e":
++			o.err = true
++			return o
++		case "--new-code":
+ 		default:
+ 			if !strings.HasPrefix(arg, "-") && !commandSeen && commands[arg] {
+ 				o.command = arg
+@@ -325,6 +328,10 @@ func resolvedExecPath() string {
+ 		return
+ 	}
+ 	argv := os.Args[1:]
++	if len(argv) == 1 && argv[0] == "--relay-only" {
++		fmt.Println("ALMA_RELAY_ONLY_V1")
++		return
++	}
+ 	o := parseArgs(argv)
+ 	if !o.err && o.command == "build-version" {
+ 		if v := strings.TrimSpace(buildVersion); v != "" {
+@@ -334,7 +341,10 @@ func main() {
+ 		}
+ 		return
+ 	}
+-	if o.err || o.command != "serve" {
++	if o.err {
++		log.Fatal("ALMA_RELAY_ONLY_V1: invalid arguments")
++	}
++	if o.command != "serve" {
+ 		execNode(argv)
+ 	}
+ 	gctune.Start()
+diff --git a/server-go/internal/dataimport/dataimport.go b/server-go/internal/dataimport/dataimport.go
+--- a/server-go/internal/dataimport/dataimport.go
++++ b/server-go/internal/dataimport/dataimport.go
+@@ -808,6 +808,12 @@ func importedRelay(stored, imported any) any {
+ 	out := in.Clone()
+ 	cur, _ := jsonx.AsObject(stored)
+ 	if code, _ := cur.Val("connectCode").(string); cur != nil && code != "" {
++		// A local plain code cannot become an E2E secret on restore.
++		if cur.Has("e2eEncryption") && cur.Val("e2eEncryption") != true && (!in.Has("e2eEncryption") || in.Val("e2eEncryption") == true) {
++			out.Set("connectCode", newConnectCode())
++			out.Delete("retiredCodes")
++			return out
++		}
+ 		for _, k := range []string{"connectCode", "retiredCodes"} {
+ 			if v, has := cur.Get(k); has {
+ 				out.Set(k, v)
+diff --git a/server-go/internal/dataimport/dataimport_test.go b/server-go/internal/dataimport/dataimport_test.go
+--- a/server-go/internal/dataimport/dataimport_test.go
++++ b/server-go/internal/dataimport/dataimport_test.go
+@@ -271,4 +271,11 @@ func TestImportSettingsRelayPairing(t *testing.T) {
+ 	if g := rows(t, db, `SELECT settings_data FROM app_settings`); g != `{"mobileRelay":{"enabled":true,"connectCode":"mine","serverUrl":"https://r","retiredCodes":["m"]},"a":1}` {
+ 		t.Fatal(g)
+ 	}
++	for _, relay := range []string{`{"enabled":true,"e2eEncryption":true,"retiredCodes":["x"]}`, `{"enabled":true,"connectCode":"theirs"}`} {
++		exec(t, db, `UPDATE app_settings SET settings_data = '{"mobileRelay":{"e2eEncryption":false,"connectCode":"plain","retiredCodes":["old"]}}'`)
++		routetest.Obj(t, r, "POST", "/api/data/import", `{"data":{"settings":{"mobileRelay":`+relay+`}}}`, 200)
++		if g := rows(t, db, `SELECT json_extract(settings_data, '$.mobileRelay.connectCode'), json_type(settings_data, '$.mobileRelay.retiredCodes') IS NULL FROM app_settings`); g != "fresh|1" {
++			t.Fatal(g)
++		}
++	}
+ }
+diff --git a/server-go/internal/iabhost/g201d2_test.go b/server-go/internal/iabhost/g201d2_test.go
+--- a/server-go/internal/iabhost/g201d2_test.go
++++ b/server-go/internal/iabhost/g201d2_test.go
+@@ -229,7 +229,7 @@ func TestG201d2SessionOptions(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	id := sess.ID()
+-	want(t, read(t, host), `{"type":"rtc_bridge","m":{"t":"create","id":"`+id+`","iceServers":[],"relayOnly":false,"width":1280,"height":800,"maxWidth":1920,"maxHeight":1920,"source":{"kind":"display","id":"screen:5:0","maxWidth":1920,"maxHeight":1920},"audio":true,"maxBitrate":8000000,"fps":60,"cursor":false,"hevc444":true}}`)
++	want(t, read(t, host), `{"type":"rtc_bridge","m":{"t":"create","id":"`+id+`","iceServers":[],"relayOnly":true,"width":1280,"height":800,"maxWidth":1920,"maxHeight":1920,"source":{"kind":"display","id":"screen:5:0","maxWidth":1920,"maxHeight":1920},"audio":true,"maxBitrate":8000000,"fps":60,"cursor":false,"hevc444":true}}`)
+ 
+ 	fps, disp, on := 30, int64(7), true
+ 	sess.Update(RTCLimits{Fps: &fps, Cursor: &on, Display: &disp})
+diff --git a/server-go/internal/iabhost/hub_test.go b/server-go/internal/iabhost/hub_test.go
+--- a/server-go/internal/iabhost/hub_test.go
++++ b/server-go/internal/iabhost/hub_test.go
+@@ -294,7 +294,7 @@ func TestB66RequestTimeout(t *testing.T) {
+ func TestB66PhoneRelay(t *testing.T) {
+ 	var turnMu sync.Mutex
+ 	var turnAuth []string
+-	turn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++	turn := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		turnMu.Lock()
+ 		turnAuth = append(turnAuth, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+ 		turnMu.Unlock()
+@@ -304,6 +304,7 @@ func TestB66PhoneRelay(t *testing.T) {
+ 	st, _ := jsonx.Parse([]byte(`{"mobileRelay":{"serverUrl":"` + turn.URL + `//","registrationKey":"k"}}`))
+ 	so, _ := jsonx.AsObject(st)
+ 	r := newRig(t, so, true)
++	r.hub.cfg.Client = turn.Client
+ 
+ 	host := r.dial(HostPath, false)
+ 	read(t, host)
+@@ -320,7 +321,7 @@ func TestB66PhoneRelay(t *testing.T) {
+ 	write(t, ph, `{"type":"rtc_start","relayOnly":true}`)
+ 	want(t, read(t, host), `{"type":"live","sid":"l1","msg":{"type":"rtc_start","relayOnly":true,"iceServers":[{"urls":"turn:a","username":"u","credential":"c"}]}}`)
+ 	write(t, ph, `{"type":["rtc_start"],"relayOnly":1}`)
+-	want(t, read(t, host), `{"type":"live","sid":"l1","msg":{"type":"rtc_start","relayOnly":false,"iceServers":[{"urls":"turn:a","username":"u","credential":"c"}]}}`)
++	want(t, read(t, host), `{"type":"live","sid":"l1","msg":{"type":"rtc_start","relayOnly":true,"iceServers":[{"urls":"turn:a","username":"u","credential":"c"}]}}`)
+ 	turnMu.Lock()
+ 	if strings.Join(turnAuth, "|") != "POST /turn Bearer k" {
+ 		t.Fatal(turnAuth)
+@@ -372,10 +373,10 @@ func TestB66TurnFallbacks(t *testing.T) {
+ 		`nope`:                      0,
+ 		`{"iceServers":[{"urls":["a"]}],"ttl":0}`: 1,
+ 	} {
+-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
++		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
+ 		st, _ := jsonx.Parse([]byte(`{"mobileRelay":{"serverUrl":"` + srv.URL + `"}}`))
+ 		so, _ := jsonx.AsObject(st)
+-		h := New(Config{Settings: func(context.Context) (*jsonx.Object, error) { return so, nil }})
++		h := New(Config{Client: srv.Client, Settings: func(context.Context) (*jsonx.Object, error) { return so, nil }})
+ 		got := h.iceServers()
+ 		if len(got) != want || got == nil {
+ 			t.Errorf("%s: %v", body, got)
+diff --git a/server-go/internal/iabhost/idle.go b/server-go/internal/iabhost/idle.go
+--- a/server-go/internal/iabhost/idle.go
++++ b/server-go/internal/iabhost/idle.go
+@@ -166,12 +166,39 @@ func (h *Hub) relayDown(c, upc *client) {
+ 		if err != nil {
+ 			break
+ 		}
+-		c.send(data)
++		c.send(relayOnlyMedia(data))
+ 	}
+ 	// Node went away: the bridge is gone, so the app dials again.
+ 	c.closeAfterQueued(websocket.StatusServiceRestart, "server restarting")
+ }
+ 
++// Node also creates media sessions over this bridge. Enforce the same
++// TURN-only ICE policy at the last hop to the native host.
++func relayOnlyMedia(data []byte) []byte {
++	v, err := jsonx.Parse(data)
++	frame, ok := jsonx.AsObject(v)
++	if err != nil || !ok {
++		return data
++	}
++	var msg *jsonx.Object
++	switch frame.Val("type") {
++	case "rtc_bridge":
++		msg, ok = jsonx.AsObject(frame.Val("m"))
++		if !ok || msg.Val("t") != "create" {
++			return data
++		}
++	case "live":
++		msg, ok = jsonx.AsObject(frame.Val("msg"))
++		if !ok || msg.Val("type") != "rtc_start" {
++			return data
++		}
++	default:
++		return data
++	}
++	msg.Set("relayOnly", true)
++	return jsonx.Marshal(frame)
++}
++
+ // AwaitHandover is for a caller about to reach a just-woken Node (the
+ // server's awaitHandovers): a host that dialed while Node was idle is
+ // Node's (agent browser tool, herdr computer ops, the WebRTC bridge) only
+diff --git a/server-go/internal/iabhost/phone.go b/server-go/internal/iabhost/phone.go
+--- a/server-go/internal/iabhost/phone.go
++++ b/server-go/internal/iabhost/phone.go
+@@ -115,8 +115,6 @@ func (h *Hub) ServePhone(w http.ResponseWriter, r *http.Request, threadID string
+ 			continue
+ 		}
+ 		if typ == "rtc_start" {
+-			o := v.(*jsonx.Object)
+-			relayOnly := o.Val("relayOnly") == true
+ 			send := func(ice []any) {
+ 				h.mu.Lock()
+ 				defer h.mu.Unlock()
+@@ -125,7 +123,7 @@ func (h *Hub) ServePhone(w http.ResponseWriter, r *http.Request, threadID string
+ 				}
+ 				m := jsonx.NewObject()
+ 				m.Set("type", "rtc_start")
+-				m.Set("relayOnly", relayOnly)
++				m.Set("relayOnly", true)
+ 				m.Set("iceServers", ice)
+ 				h.toHostLocked(liveFrame(sid, m))
+ 			}
+diff --git a/server-go/internal/iabhost/rtc.go b/server-go/internal/iabhost/rtc.go
+--- a/server-go/internal/iabhost/rtc.go
++++ b/server-go/internal/iabhost/rtc.go
+@@ -328,7 +328,7 @@ func (h *Hub) CreateRTC(opts RTCOptions, handlers RTCHandlers) (*RTCSession, err
+ 		ice = []any{}
+ 	}
+ 	m.Set("iceServers", ice)
+-	m.Set("relayOnly", opts.RelayOnly)
++	m.Set("relayOnly", true)
+ 	setPositive(m, "width", opts.Width)
+ 	setPositive(m, "height", opts.Height)
+ 	setPositive(m, "maxWidth", opts.MaxWidth)
+diff --git a/server-go/internal/iabhost/rtc_test.go b/server-go/internal/iabhost/rtc_test.go
+--- a/server-go/internal/iabhost/rtc_test.go
++++ b/server-go/internal/iabhost/rtc_test.go
+@@ -50,7 +50,7 @@ func TestG199RTCBridge(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	id := sess.ID()
+-	want(t, read(t, host), `{"type":"rtc_bridge","m":{"t":"create","id":"`+id+`","iceServers":[{"urls":"stun:example.invalid"}],"relayOnly":false,"width":390,"height":844,"audio":false,"maxBitrate":8,"startBitrate":3,"minBitrate":1}}`)
++	want(t, read(t, host), `{"type":"rtc_bridge","m":{"t":"create","id":"`+id+`","iceServers":[{"urls":"stun:example.invalid"}],"relayOnly":true,"width":390,"height":844,"audio":false,"maxBitrate":8,"startBitrate":3,"minBitrate":1}}`)
+ 
+ 	sess.SendFrame("AAAA", 390, 844)
+ 	want(t, read(t, host), `{"type":"rtc_bridge","m":{"t":"frame","id":"`+id+`","data":"AAAA","width":390,"height":844}}`)
+@@ -102,3 +102,15 @@ func TestG199RTCBridge(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ }
++
++func TestRelayOnlyMedia(t *testing.T) {
++	for raw, expected := range map[string]string{
++		`{"type":"rtc_bridge","m":{"t":"create","relayOnly":false}}`: `{"type":"rtc_bridge","m":{"t":"create","relayOnly":true}}`,
++		`{"type":"live","msg":{"type":"rtc_start"}}`:                 `{"type":"live","msg":{"type":"rtc_start","relayOnly":true}}`,
++		`{"type":"rtc_bridge","m":{"t":"frame"}}`:                    `{"type":"rtc_bridge","m":{"t":"frame"}}`,
++	} {
++		if got := string(relayOnlyMedia([]byte(raw))); got != expected {
++			t.Fatalf("%s: %s", raw, got)
++		}
++	}
++}
+diff --git a/server-go/internal/iabhost/turn.go b/server-go/internal/iabhost/turn.go
+--- a/server-go/internal/iabhost/turn.go
++++ b/server-go/internal/iabhost/turn.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	"github.com/yetone/alma/server-go/internal/jsonx"
+ 	"github.com/yetone/alma/server-go/internal/providers"
++	"github.com/yetone/alma/server-go/internal/settings"
+ )
+ 
+ // DefaultRelayURL is DEFAULT_MOBILE_RELAY_URL.
+@@ -110,6 +111,9 @@ func (h *Hub) fetchTurn() ([]any, float64) {
+ 	if base == "" {
+ 		base = DefaultRelayURL
+ 	}
++	if !settings.SecureRelayURL(base) {
++		return nil, 0
++	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), turnTimeout)
+ 	defer cancel()
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/turn", bytes.NewReader(nil))
+@@ -124,7 +128,7 @@ func (h *Hub) fetchTurn() ([]any, float64) {
+ 	if h.cfg.Client != nil {
+ 		client = h.cfg.Client()
+ 	}
+-	resp, err := client.Do(req)
++	resp, err := settings.RelayClient(client).Do(req)
+ 	if err != nil {
+ 		h.cfg.Logf("[iab-rtc] TURN credentials unavailable: %v", err)
+ 		return nil, 0
+diff --git a/server-go/internal/mobilerelay/mobilerelay.go b/server-go/internal/mobilerelay/mobilerelay.go
+--- a/server-go/internal/mobilerelay/mobilerelay.go
++++ b/server-go/internal/mobilerelay/mobilerelay.go
+@@ -42,7 +42,6 @@ import (
+ 
+ 	"github.com/yetone/alma/server-go/internal/httpx"
+ 	"github.com/yetone/alma/server-go/internal/jsonx"
+-	"github.com/yetone/alma/server-go/internal/lazyre"
+ 	"github.com/yetone/alma/server-go/internal/mcpclient"
+ 	"github.com/yetone/alma/server-go/internal/router"
+ 	"github.com/yetone/alma/server-go/internal/settings"
+@@ -163,7 +162,7 @@ func readConfig(st *jsonx.Object) (config, bool) {
+ 	if relay == nil {
+ 		relay = jsonx.NewObject()
+ 	}
+-	c := config{enabled: relay.Val("enabled") == true, e2e: relay.Val("e2eEncryption") != false}
++	c := config{enabled: relay.Val("enabled") == true, e2e: !relay.Has("e2eEncryption") || relay.Val("e2eEncryption") == true}
+ 	if u, ok := relay.Val("serverUrl").(string); ok {
+ 		c.serverURL = strings.TrimRight(u, "/")
+ 	}
+@@ -294,23 +293,16 @@ func publicStatus(c config, live *jsonx.Object) (*jsonx.Object, bool) {
+ 	if !ok {
+ 		return nil, false
+ 	}
+-	paired := c.enabled && c.serverURL != "" && c.connectCode != ""
++	paired := c.enabled && c.e2e && settings.SecureRelayURL(c.serverURL) && c.connectCode != ""
+ 	out := jsonx.NewObject()
+ 	out.Set("enabled", c.enabled)
+ 	out.Set("serverUrl", c.serverURL)
+ 	out.Set("e2eEncryption", c.e2e)
+-	if paired && !c.e2e {
+-		out.Set("connectUrl", c.serverURL+"/c/"+c.connectCode)
++	out.Set("connectUrl", nil)
++	if paired {
++		out.Set("pairingLink", "alma://connect?u="+mcpclient.EncodeURIComponent(c.serverURL)+"&k="+mcpclient.EncodeURIComponent(c.connectCode)+"&e2e=1")
+ 	} else {
+-		out.Set("connectUrl", nil)
+-	}
+-	switch {
+-	case !paired:
+ 		out.Set("pairingLink", nil)
+-	case c.e2e:
+-		out.Set("pairingLink", "alma://connect?u="+mcpclient.EncodeURIComponent(c.serverURL)+"&k="+mcpclient.EncodeURIComponent(c.connectCode)+"&e2e=1")
+-	default:
+-		out.Set("pairingLink", "alma://connect?u="+mcpclient.EncodeURIComponent(c.serverURL+"/c/"+c.connectCode))
+ 	}
+ 	out.Set("hasToken", c.registrationKey != "")
+ 	out.Set("accountEmail", email)
+@@ -417,6 +409,10 @@ func set(fs []field, key string, val any, undef bool) []field {
+ // On success it has answered with the public status.
+ func (s *Service) mutate(w http.ResponseWriter, r *http.Request, next func(c config, stored *jsonx.Object) []field) error {
+ 	after, live, err := s.write(r, next, true)
++	if errors.Is(err, errRelayPolicy) {
++		httpx.Error(w, r, 400, relayPolicyError)
++		return nil
++	}
+ 	if errors.Is(err, httpx.ErrDefer) {
+ 		return err
+ 	}
+@@ -463,8 +459,17 @@ func (s *Service) write(r *http.Request, next func(c config, stored *jsonx.Objec
+ 				merged.Set(f.key, f.val)
+ 			}
+ 		}
++		// Plain pairing codes were disclosed to the relay. Never use them
++		// for E2E, even to authenticate a retired-code response.
++		if !c.e2e && merged.Val("e2eEncryption") == true {
++			merged.Set("connectCode", s.generateConnectCode())
++			merged.Delete("retiredCodes")
++		}
+ 		st.Set("mobileRelay", merged)
+ 		after, _ = readConfig(st)
++		if after.enabled && (!after.e2e || !settings.SecureRelayURL(after.serverURL)) {
++			return errRelayPolicy
++		}
+ 		if _, ok := accountEmail(after.registrationKey); withStatus && !ok {
+ 			return httpx.ErrDefer // a status this port would not compute
+ 		}
+@@ -481,7 +486,9 @@ func (s *Service) write(r *http.Request, next func(c config, stored *jsonx.Objec
+ 	return after, live, nil
+ }
+ 
+-var httpURL = lazyre.New(`^https?://`)
++const relayPolicyError = "ALMA_RELAY_ONLY_V1 requires HTTPS and E2E encryption"
++
++var errRelayPolicy = errors.New(relayPolicyError)
+ 
+ // POST /api/mobile-relay/enable
+ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over bool) error {
+@@ -493,23 +500,19 @@ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over
+ 	if v, ok := in.Val("serverUrl").(string); ok {
+ 		serverURL = strings.TrimRight(jsonx.TrimJS(v), "/")
+ 	}
+-	if !httpURL.MatchString(serverURL) {
+-		httpx.Error(w, r, 400, "Relay server URL must start with http:// or https://")
++	if !settings.SecureRelayURL(serverURL) || (in.Has("e2eEncryption") && in.Val("e2eEncryption") != true) {
++		httpx.Error(w, r, 400, relayPolicyError)
+ 		return nil
+ 	}
+-	e2e, hasE2E := in.Val("e2eEncryption").(bool)
+ 	relayToken, hasToken := in.Val("relayToken").(string)
+ 	if hasToken {
+ 		relayToken = jsonx.TrimJS(relayToken)
+ 	}
+ 	return s.mutate(w, r, func(c config, st *jsonx.Object) []field {
+ 		code := c.connectCode
+-		if code == "" {
++		if c.e2e && code == "" {
+ 			code = s.generateConnectCode()
+ 		}
+-		if !hasE2E {
+-			e2e = c.e2e
+-		}
+ 		var given *string
+ 		if hasToken {
+ 			given = &relayToken
+@@ -519,7 +522,7 @@ func (s *Service) enable(w http.ResponseWriter, r *http.Request, b []byte, over
+ 			{key: "enabled", val: true},
+ 			{key: "serverUrl", val: serverURL},
+ 			{key: "connectCode", val: code},
+-			{key: "e2eEncryption", val: e2e},
++			{key: "e2eEncryption", val: true},
+ 			{key: "registrationKey", val: key, undef: key == ""},
+ 			{key: "registrationKeys", val: away, undef: away == nil},
+ 		}
+@@ -550,8 +553,12 @@ func (s *Service) e2e(w http.ResponseWriter, r *http.Request, b []byte, over boo
+ 		httpx.Error(w, r, 400, "enabled must be a boolean")
+ 		return nil
+ 	}
++	if !enabled {
++		httpx.Error(w, r, 400, relayPolicyError)
++		return nil
++	}
+ 	return s.mutate(w, r, func(c config, _ *jsonx.Object) []field {
+-		return set(currentFields(c), "e2eEncryption", enabled, false)
++		return set(currentFields(c), "e2eEncryption", true, false)
+ 	})
+ }
+ 
+diff --git a/server-go/internal/mobilerelay/mobilerelay_test.go b/server-go/internal/mobilerelay/mobilerelay_test.go
+--- a/server-go/internal/mobilerelay/mobilerelay_test.go
++++ b/server-go/internal/mobilerelay/mobilerelay_test.go
+@@ -109,23 +109,26 @@ func TestStatusNoRow(t *testing.T) {
+ func TestStatusLegacyAndLinks(t *testing.T) {
+ 	reg, _ := setup(t, `{"mobileRelay":{"enabled":true,"serverUrl":"https://alma-relay.yetoneful.workers.dev//","connectCode":"a b","e2eEncryption":false}}`)
+ 	want(t, reg, "/api/mobile-relay/status", "", 200,
+-		`{"enabled":true,"serverUrl":"https://relay.alma.now","e2eEncryption":false,"connectUrl":"https://relay.alma.now/c/a b","pairingLink":"alma://connect?u=https%3A%2F%2Frelay.alma.now%2Fc%2Fa%20b","hasToken":false,"accountEmail":null,`+live)
++		`{"enabled":true,"serverUrl":"https://relay.alma.now","e2eEncryption":false,"connectUrl":null,"pairingLink":null,"hasToken":false,"accountEmail":null,`+live)
+ }
+ 
+-func TestEnableTokenE2E(t *testing.T) {
++func TestRelayOnlyEnableTokenE2E(t *testing.T) {
+ 	reg, f := setup(t, `{"theme":"dark","mobileRelay":{"deviceName":"Desk","registrationKey":""}}`)
+-	bad := `{"error":"Relay server URL must start with http:// or https://"}`
++	bad := `{"error":"` + relayPolicyError + `"}`
+ 	want(t, reg, "/api/mobile-relay/enable", "", 400, bad)
+ 	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":7}`, 400, bad)
+ 	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":"ftp://x"}`, 400, bad)
++	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":"http://r.test"}`, 400, bad)
++	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":"https://r.test","e2eEncryption":false}`, 400, bad)
++	want(t, reg, "/api/mobile-relay/e2e", `{"enabled":false}`, 400, bad)
+ 	if f.reads+f.syncs != 0 {
+ 		t.Fatal("a 400 reached the bridge")
+ 	}
+ 
+-	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":" http://r.test// ","e2eEncryption":false}`, 200,
+-		`{"enabled":true,"serverUrl":"http://r.test","e2eEncryption":false,"connectUrl":"http://r.test/c/code1","pairingLink":"alma://connect?u=http%3A%2F%2Fr.test%2Fc%2Fcode1","hasToken":false,"accountEmail":null,`+live)
++	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":" https://r.test// ","e2eEncryption":true}`, 200,
++		`{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=https%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":false,"accountEmail":null,`+live)
+ 	// The spread keeps deviceName's place; registrationKey: undefined drops the stored key.
+-	if got := stored(t, f); got != `{"theme":"dark","mobileRelay":{"deviceName":"Desk","enabled":true,"serverUrl":"http://r.test","connectCode":"code1","e2eEncryption":false}}` {
++	if got := stored(t, f); got != `{"theme":"dark","mobileRelay":{"deviceName":"Desk","enabled":true,"serverUrl":"https://r.test","connectCode":"code1","e2eEncryption":true}}` {
+ 		t.Fatalf("stored %s", got)
+ 	}
+ 	if f.syncs != 1 {
+@@ -135,32 +138,32 @@ func TestEnableTokenE2E(t *testing.T) {
+ 	enc := base64.RawURLEncoding.EncodeToString
+ 	jwt := enc([]byte(`{"alg":"none"}`)) + "." + enc([]byte(`{"email":"me@x.test"}`)) + ".sig"
+ 	want(t, reg, "/api/mobile-relay/token", `{"relayToken":"  `+jwt+`  "}`, 200,
+-		`{"enabled":true,"serverUrl":"http://r.test","e2eEncryption":false,"connectUrl":"http://r.test/c/code1","pairingLink":"alma://connect?u=http%3A%2F%2Fr.test%2Fc%2Fcode1","hasToken":true,"accountEmail":"me@x.test",`+live)
+-	if got := stored(t, f); got != `{"theme":"dark","mobileRelay":{"deviceName":"Desk","enabled":true,"serverUrl":"http://r.test","connectCode":"code1","e2eEncryption":false,"registrationKey":"`+jwt+`"}}` {
++		`{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=https%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":true,"accountEmail":"me@x.test",`+live)
++	if got := stored(t, f); got != `{"theme":"dark","mobileRelay":{"deviceName":"Desk","enabled":true,"serverUrl":"https://r.test","connectCode":"code1","e2eEncryption":true,"registrationKey":"`+jwt+`"}}` {
+ 		t.Fatalf("stored %s", got)
+ 	}
+ 
+ 	want(t, reg, "/api/mobile-relay/e2e", `{}`, 400, `{"error":"enabled must be a boolean"}`)
+ 	want(t, reg, "/api/mobile-relay/e2e", `{"enabled":true}`, 200,
+-		`{"enabled":true,"serverUrl":"http://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=http%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":true,"accountEmail":"me@x.test",`+live)
++		`{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=https%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":true,"accountEmail":"me@x.test",`+live)
+ 
+ 	// Enabling again keeps the code and the token unless one is given.
+-	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":"http://r.test","relayToken":" "}`, 200,
+-		`{"enabled":true,"serverUrl":"http://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=http%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":false,"accountEmail":null,`+live)
++	want(t, reg, "/api/mobile-relay/enable", `{"serverUrl":"https://r.test","relayToken":" "}`, 200,
++		`{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=https%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":false,"accountEmail":null,`+live)
+ 
+ 	want(t, reg, "/api/mobile-relay/disable", "", 200,
+-		`{"enabled":false,"serverUrl":"http://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":null,"hasToken":false,"accountEmail":null,`+live)
++		`{"enabled":false,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":null,"hasToken":false,"accountEmail":null,`+live)
+ }
+ 
+-func TestRegenerate(t *testing.T) {
++func TestRelayOnlyRegenerate(t *testing.T) {
+ 	now := int64(1_000_000_000_000)
+ 	old := now - retiredTTLms // expired (at must be > cutoff)
+-	reg, f := setup(t, `{"mobileRelay":{"enabled":true,"serverUrl":"http://r.test","connectCode":"c0","retiredCodes":[`+
++	reg, f := setup(t, `{"mobileRelay":{"enabled":true,"serverUrl":"https://r.test","connectCode":"c0","retiredCodes":[`+
+ 		`{"code":"x","at":`+itoa(old)+`},{"code":"a","at":`+itoa(now-3)+`,"extra":1},"junk",{"code":"","at":`+itoa(now)+`},`+
+ 		`{"code":"b","at":`+itoa(now-2)+`},{"code":"c","at":`+itoa(now-1)+`}]}}`)
+ 	want(t, reg, "/api/mobile-relay/regenerate", "", 200,
+-		`{"enabled":true,"serverUrl":"http://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=http%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":false,"accountEmail":null,`+live)
+-	if got := stored(t, f); got != `{"mobileRelay":{"enabled":true,"serverUrl":"http://r.test","connectCode":"code1","retiredCodes":[`+
++		`{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":true,"connectUrl":null,"pairingLink":"alma://connect?u=https%3A%2F%2Fr.test&k=code1&e2e=1","hasToken":false,"accountEmail":null,`+live)
++	if got := stored(t, f); got != `{"mobileRelay":{"enabled":true,"serverUrl":"https://r.test","connectCode":"code1","retiredCodes":[`+
+ 		`{"code":"b","at":`+itoa(now-2)+`},{"code":"c","at":`+itoa(now-1)+`},{"code":"c0","at":`+itoa(now)+`}],"e2eEncryption":true}}` {
+ 		t.Fatalf("stored %s", got)
+ 	}
+@@ -232,3 +235,29 @@ func TestAccountEmail(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestRelayOnlyRotatePlainPairing(t *testing.T) {
++	for _, route := range []string{"enable", "e2e"} {
++		t.Run(route, func(t *testing.T) {
++			reg, f := setup(t, `{"mobileRelay":{"enabled":true,"serverUrl":"https://r.test","e2eEncryption":false,"connectCode":"plain","retiredCodes":[{"code":"older","at":1000000000000}]}}`)
++			post := func(path string) {
++				t.Helper()
++				routetest.Obj(t, reg, "POST", "/api/mobile-relay/"+path, `{"serverUrl":"https://r.test","enabled":true}`, 200)
++			}
++			post(route)
++			if cfg, _ := SyncConfig(parseObj(t, stored(t, f)), "", "", 1000000000000); cfg.Val("connectCode") != "code1" || string(jsonx.Marshal(cfg.Val("retiredCodes"))) != "[]" {
++				t.Fatalf("unexpected pairing on migration: %s", stored(t, f))
++			}
++			post("disable")
++			if cfg, _ := SyncConfig(parseObj(t, stored(t, f)), "", "", 1000000000000); cfg != nil {
++				t.Fatal("disable kept a pairing active")
++			}
++			post("enable")
++			post("e2e")
++			cfg, _ := SyncConfig(parseObj(t, stored(t, f)), "", "", 1000000000000)
++			if f.codes != 1 || cfg.Val("connectCode") != "code1" {
++				t.Fatalf("unexpected pairing after restart: %s", stored(t, f))
++			}
++		})
++	}
++}
+diff --git a/server-go/internal/mobilerelay/oauth_test.go b/server-go/internal/mobilerelay/oauth_test.go
+--- a/server-go/internal/mobilerelay/oauth_test.go
++++ b/server-go/internal/mobilerelay/oauth_test.go
+@@ -30,7 +30,7 @@ func TestOAuthConnectAccount(t *testing.T) {
+ }
+ 
+ func TestOAuthCallbackPages(t *testing.T) {
+-	reg, f := setup(t, `{"mobileRelay":{"serverUrl":"http://127.0.0.1:1/","e2eEncryption":false}}`)
++	reg, f := setup(t, `{"mobileRelay":{"serverUrl":"https://127.0.0.1:1/","e2eEncryption":true}}`)
+ 	tok := ctToken("a@example.invalid")
+ 	page(t, reg, "", 400, msgStaleHTML)
+ 	page(t, reg, "?state=nope&token="+tok, 400, msgStaleHTML)
+@@ -46,9 +46,17 @@ func TestOAuthCallbackPages(t *testing.T) {
+ 	if f.syncs != 1 {
+ 		t.Fatalf("%d syncs", f.syncs)
+ 	}
+-	if got := stored(t, f); got != `{"mobileRelay":{"serverUrl":"http://127.0.0.1:1","e2eEncryption":false,"enabled":true,"connectCode":"code1","registrationKey":"`+tok+`"}}` {
++	if got := stored(t, f); got != `{"mobileRelay":{"serverUrl":"https://127.0.0.1:1","e2eEncryption":true,"enabled":true,"connectCode":"code1","registrationKey":"`+tok+`"}}` {
+ 		t.Fatal(got)
+ 	}
++	for _, raw := range []string{`{"mobileRelay":{"serverUrl":"http://relay.invalid"}}`, `{"mobileRelay":{"serverUrl":"https://relay.invalid","e2eEncryption":false}}`} {
++		reg, f = setup(t, raw)
++		f.oauth.Begin(false)
++		page(t, reg, "?state=st1&token="+tok, 400, relayPolicyError)
++		if f.syncs != 0 || stored(t, f) != raw {
++			t.Fatal("unsafe OAuth write")
++		}
++	}
+ 	// The team purpose keeps Remote Access as it was.
+ 	reg, f = setup(t, "")
+ 	f.oauth.Begin(true)
+diff --git a/server-go/internal/mobilerelay/probe.go b/server-go/internal/mobilerelay/probe.go
+--- a/server-go/internal/mobilerelay/probe.go
++++ b/server-go/internal/mobilerelay/probe.go
+@@ -33,6 +33,7 @@ import (
+ 
+ 	"github.com/yetone/alma/server-go/internal/httpx"
+ 	"github.com/yetone/alma/server-go/internal/jsonx"
++	"github.com/yetone/alma/server-go/internal/settings"
+ )
+ 
+ // ProbePath is the route.
+@@ -245,7 +246,7 @@ func (s *Service) probe(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
+ 	if !ok {
+ 		return httpx.ErrDefer
+ 	}
+-	if !c.enabled || c.serverURL == "" {
++	if !c.enabled || !c.e2e || !settings.SecureRelayURL(c.serverURL) {
+ 		e := jsonx.NewObject()
+ 		e.Set("error", "Remote Access is off")
+ 		httpx.JSON(w, r, 400, e)
+@@ -255,6 +256,7 @@ func (s *Service) probe(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
+ 	if s.Relay != nil && s.Relay.cfg.RelayHTTP != nil {
+ 		hc = s.Relay.cfg.RelayHTTP()
+ 	}
++	hc = settings.RelayClient(hc)
+ 	ctx := r.Context()
+ 	type hop struct {
+ 		key string
+diff --git a/server-go/internal/mobilerelay/relaykeys_test.go b/server-go/internal/mobilerelay/relaykeys_test.go
+--- a/server-go/internal/mobilerelay/relaykeys_test.go
++++ b/server-go/internal/mobilerelay/relaykeys_test.go
+@@ -80,11 +80,11 @@ func TestEnableKeepsKeysApart(t *testing.T) {
+ 		}
+ 	}
+ 	move(`{"serverUrl":"https://r.test","relayToken":"ka"}`,
+-		`"https://r.test","connectCode":"c0","e2eEncryption":false,"registrationKey":"ka","registrationKeys":{"https://relay.alma.now":"`+jwt+`"}`)
++		`"https://r.test","connectCode":"code1","e2eEncryption":true,"registrationKey":"ka","registrationKeys":{"https://relay.alma.now":"`+jwt+`"}`)
+ 	move(`{"serverUrl":"https://relay.alma.now"}`,
+-		`"https://relay.alma.now","connectCode":"c0","e2eEncryption":false,"registrationKey":"`+jwt+`","registrationKeys":{"https://r.test":"ka"}`)
++		`"https://relay.alma.now","connectCode":"code1","e2eEncryption":true,"registrationKey":"`+jwt+`","registrationKeys":{"https://r.test":"ka"}`)
+ 	move(`{"serverUrl":"https://r.test"}`,
+-		`"https://r.test","connectCode":"c0","e2eEncryption":false,"registrationKey":"ka","registrationKeys":{"https://relay.alma.now":"`+jwt+`"}`)
++		`"https://r.test","connectCode":"code1","e2eEncryption":true,"registrationKey":"ka","registrationKeys":{"https://relay.alma.now":"`+jwt+`"}`)
+ }
+ 
+ func TestTeamRelayReady(t *testing.T) {
+diff --git a/server-go/internal/mobilerelay/relaysync.go b/server-go/internal/mobilerelay/relaysync.go
+--- a/server-go/internal/mobilerelay/relaysync.go
++++ b/server-go/internal/mobilerelay/relaysync.go
+@@ -1,21 +1,16 @@
+ package mobilerelay
+ 
+-// G37: syncMobileRelayFromSettings in Go. The settings row decides what
+-// runs: the relay clients (the Runtime) and, for an E2E pairing, LAN
+-// direct. Node no longer computes the config; under ALMA_GO_RELAY_SYNC its
+-// sync is a `{op:'sync'}` to here, and the Go server syncs at boot and
+-// after its own settings writes. The same settings again are a no-op.
++// The stored settings are the only source of mobile relay configuration.
+ 
+ import (
+ 	"context"
+-	"log"
+ 	"math"
+ 	"strconv"
+ 	"sync"
+-	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/yetone/alma/server-go/internal/jsonx"
++	"github.com/yetone/alma/server-go/internal/settings"
+ )
+ 
+ // SyncConfig is syncMobileRelayFromSettings' computation on the stored
+@@ -23,21 +18,15 @@ import (
+ // deduplicated by (JSON null for nil).
+ func SyncConfig(st *jsonx.Object, deviceName, logFile string, now int64) (*jsonx.Object, string) {
+ 	c, ok := readConfig(st)
+-	if !ok {
+-		// `settings.mobileRelay || {}` of a truthy non-object: nothing set.
+-		c = config{e2e: true}
+-	}
+-	if !(c.enabled && c.serverURL != "" && c.connectCode != "") {
++	if !ok || !c.enabled || !c.e2e || !settings.SecureRelayURL(c.serverURL) || c.connectCode == "" {
+ 		return nil, "null"
+ 	}
+ 	// A retired code's answer is signed with that code, so only E2E pairings keep them.
+ 	retired := []any{}
+-	if c.e2e {
+-		for _, v := range retiredCodes(st, now) {
+-			e, _ := jsonx.AsObject(v)
+-			if code, _ := e.Val("code").(string); code != c.connectCode {
+-				retired = append(retired, code)
+-			}
++	for _, v := range retiredCodes(st, now) {
++		e, _ := jsonx.AsObject(v)
++		if code, _ := e.Val("code").(string); code != c.connectCode {
++			retired = append(retired, code)
+ 		}
+ 	}
+ 	key := string(jsonx.Marshal([]any{c.serverURL, c.connectCode, c.registrationKey, c.e2e, deviceName, retired}))
+@@ -67,14 +56,10 @@ type SyncerConfig struct {
+ 	DeviceName func(st *jsonx.Object) string
+ 	// LogFile is mobileRelayLogFile() (userData/logs/mobile-relay.log).
+ 	LogFile string
+-	// LocalAddr is 127.0.0.1:<public port>, where LAN direct's tunnels go.
+-	LocalAddr string
+-	// DeclinedPath is userData/lan-firewall-tailnet-declined.
+-	DeclinedPath string
+-	now          func() time.Time // tests
++	now     func() time.Time // tests
+ }
+ 
+-// Syncer owns what the relay settings start: the relay clients and LAN direct.
++// Syncer serializes settings reads and relay updates.
+ type Syncer struct {
+ 	cfg SyncerConfig
+ 
+@@ -83,7 +68,6 @@ type Syncer struct {
+ 	key     string
+ 	lan     *LanDirect
+ 	closed  bool
+-	typed   atomic.Pointer[[]string] // ManualTailnetHosts of the last sync
+ }
+ 
+ // NewSyncer makes a Syncer and points the runtime's LAN answers at it.
+@@ -107,10 +91,14 @@ func (s *Syncer) Sync(ctx context.Context) {
+ 		return
+ 	}
+ 	if s.cfg.LogFile != "" {
+-		s.cfg.Relay.log.SetFile(s.cfg.LogFile) // LAN direct's lines too, before the first apply
++		s.cfg.Relay.log.SetFile(s.cfg.LogFile)
+ 	}
++	s.lan.Stop()
++	s.lan = nil
+ 	st, err := s.cfg.Settings(ctx)
+ 	if err != nil {
++		s.applied, s.key = false, ""
++		s.cfg.Relay.Apply(nil)
+ 		s.cfg.Relay.log.Log("error", "Failed to sync from settings:", err.Error())
+ 		return
+ 	}
+@@ -118,66 +106,29 @@ func (s *Syncer) Sync(ctx context.Context) {
+ 	if s.cfg.now != nil {
+ 		now = s.cfg.now()
+ 	}
+-	typed := ManualTailnetHosts(st)
+-	s.typed.Store(&typed)
+ 	deviceName := ""
+ 	if s.cfg.DeviceName != nil {
+ 		deviceName = s.cfg.DeviceName(st)
+ 	}
+ 	cfg, key := SyncConfig(st, deviceName, s.cfg.LogFile, now.UnixMilli())
+-	if s.applied && key == s.key {
++	if s.applied && key == s.key && (cfg == nil || s.cfg.Relay.Main() != nil) {
+ 		return
+ 	}
+ 	s.applied, s.key = true, key
+-	s.lan.Stop()
+-	s.lan = nil
+-	if cfg != nil && cfg.Val("e2eEncryption") == true {
+-		code, _ := cfg.Val("connectCode").(string)
+-		lan := NewLanDirect(LanDirectConfig{
+-			Code: code, LocalAddr: s.cfg.LocalAddr, Host: s.cfg.Relay.host,
+-			Log: &s.cfg.Relay.log, DeclinedPath: s.cfg.DeclinedPath,
+-			Tailnet: s.manualTailnet,
+-		})
+-		if err := lan.Start(); err != nil {
+-			log.Printf("[LanDirect] Failed to start: %v", err)
+-		} else {
+-			s.lan = lan
+-		}
+-	}
+ 	s.cfg.Relay.Apply(cfg)
+ }
+ 
+-// manualTailnet is network.tailnetAddress as of the last sync: a settings
+-// write syncs, so an address typed in Settings is offered without a restart.
+-func (s *Syncer) manualTailnet() []string {
+-	if p := s.typed.Load(); p != nil {
+-		return *p
+-	}
+-	return nil
+-}
+-
+ func (s *Syncer) current() *LanDirect {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 	return s.lan
+ }
+ 
+-// LANJSON is JSON.stringify(lanDirect?.candidates() ?? null).
+-func (s *Syncer) LANJSON() string {
+-	if l := s.current(); l != nil {
+-		return l.CandidatesJSON()
+-	}
+-	return "null"
+-}
++// Keep both callbacks installed so neither tunnel falls back to Node.
++func (s *Syncer) LANJSON() string { return "null" }
+ 
+-// AnswerRTC answers a phone's WebRTC offer with LAN direct's peer (off
+-// while LAN direct is: a pairing without E2E).
+-func (s *Syncer) AnswerRTC(ctx context.Context, offer string) (string, error) {
+-	l := s.current()
+-	if l == nil {
+-		return "", errRTCOff
+-	}
+-	return l.AnswerRTC(ctx, offer)
++func (s *Syncer) AnswerRTC(context.Context, string) (string, error) {
++	return "", errRTCOff
+ }
+ 
+ // LanFirewall is the live status' lanFirewall: {name, port} or nil.
+diff --git a/server-go/internal/mobilerelay/relaysync_test.go b/server-go/internal/mobilerelay/relaysync_test.go
+--- a/server-go/internal/mobilerelay/relaysync_test.go
++++ b/server-go/internal/mobilerelay/relaysync_test.go
+@@ -2,7 +2,9 @@ package mobilerelay
+ 
+ import (
+ 	"context"
+-	"path/filepath"
++	"errors"
++	"net/http"
++	"net/http/httptest"
+ 	"strconv"
+ 	"strings"
+ 	"testing"
+@@ -35,17 +37,6 @@ func TestSyncConfigMatchesNode(t *testing.T) {
+ 		t.Fatalf("cfg %s", got)
+ 	}
+ 
+-	// Plain (no E2E): no retired codes; no registration key: '' in the key, absent in the config.
+-	st = parseObj(t, `{"mobileRelay":{"enabled":true,"serverUrl":"http://r.test","connectCode":"c","e2eEncryption":false,"registrationKey":"",
+-		"retiredCodes":[{"code":"c1","at":`+strconv.FormatInt(syncNow, 10)+`}]}}`)
+-	cfg, key = SyncConfig(st, "Mac", "", syncNow)
+-	if key != `["http://r.test","c","",false,"Mac",[]]` {
+-		t.Fatalf("plain key %s", key)
+-	}
+-	if got := string(jsonx.Marshal(cfg)); got != `{"serverUrl":"http://r.test","connectCode":"c","e2eEncryption":false,"deviceName":"Mac","retiredCodes":[],"logFile":null}` {
+-		t.Fatalf("plain cfg %s", got)
+-	}
+-
+ 	for _, s := range []string{
+ 		`{}`,
+ 		`{"mobileRelay":null}`,
+@@ -61,133 +52,107 @@ func TestSyncConfigMatchesNode(t *testing.T) {
+ 	}
+ }
+ 
+-func TestSyncerAppliesAndRunsLanDirect(t *testing.T) {
+-	lanFixture(t)
+-	dir := t.TempDir()
+-	stored := `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c1"}}`
+-	reads := 0
+-	rt := NewRuntime(RuntimeConfig{LocalAddr: "127.0.0.1:9"})
++// All dials terminate in memory, even if the tests run with network access.
++type offlineRelay struct{}
++
++func (offlineRelay) RoundTrip(*http.Request) (*http.Response, error) {
++	return nil, errors.New("offline test relay")
++}
++
++func offlineRuntime(t *testing.T) *Runtime {
++	t.Helper()
++	rt := NewRuntime(RuntimeConfig{RelayHTTP: func() *http.Client { return &http.Client{Transport: offlineRelay{}} }})
+ 	t.Cleanup(rt.Close)
+-	name := "Mac"
+-	s := NewSyncer(SyncerConfig{
+-		Relay: rt,
+-		Settings: func(context.Context) (*jsonx.Object, error) {
+-			reads++
+-			return parseObj(t, stored), nil
+-		},
+-		DeviceName: func(*jsonx.Object) string { return name },
+-		LogFile:    filepath.Join(dir, "logs", "mobile-relay.log"),
+-		LocalAddr:  "127.0.0.1:9",
+-		now:        func() time.Time { return time.UnixMilli(syncNow) },
+-	})
++	return rt
++}
++
++func TestRelayOnlySync(t *testing.T) {
++	const stored = `{"mobileRelay":{"enabled":true,"serverUrl":"https://relay.invalid","connectCode":"main","e2eEncryption":true,"retiredCodes":[{"code":"old","at":1800000000000}]},"network":{"tailnetAddress":"100.64.0.1"}}`
++	var readErr error
++	st := parseObj(t, stored)
++	rt := offlineRuntime(t)
++	s := NewSyncer(SyncerConfig{Relay: rt, Settings: func(context.Context) (*jsonx.Object, error) { return st, readErr }, now: func() time.Time { return time.UnixMilli(syncNow) }})
+ 	t.Cleanup(s.Close)
+ 	ctx := context.Background()
+-
+-	s.Sync(ctx)
++	rt.onSync(ctx)
+ 	main := rt.Main()
+-	if main == nil || main.cfg.ConnectCode != "c1" || !main.cfg.E2E || main.cfg.DeviceName != "Mac" {
+-		t.Fatal("relay not applied")
++	if main == nil || main.cfg.ConnectCode != "main" || !main.cfg.E2E || len(rt.retired) != 1 || !rt.retired[0].cfg.E2E || !rt.retired[0].cfg.Retired {
++		t.Fatal("missing E2E main or retired client")
+ 	}
+-	lan := s.current()
+-	if lan == nil || lan.Port() == 0 || lan.cfg.Code != "c1" {
+-		t.Fatal("LAN direct not started")
++	retired := rt.retired[0]
++	if s.current() != nil || s.LanFirewall() != nil || rt.lanJSON() == "" || rt.lanJSON() != "null" {
++		t.Fatal("LAN direct active")
+ 	}
+-	// The runtime's tunnels answer the LAN candidates from here.
+-	if got, _ := rt.host.LAN(ctx); got != lan.CandidatesJSON() || got == "null" {
+-		t.Fatalf("lan %s", got)
++	if got, err := rt.host.LAN(ctx); got != "null" || err != nil {
++		t.Fatalf("LAN %s %v", got, err)
+ 	}
+-	waitLog(t, filepath.Join(dir, "logs", "mobile-relay.log"), "LAN direct listening on tcp/"+strconv.Itoa(lan.Port()))
+-
+-	// The same settings again: nothing restarts.
+-	s.Sync(ctx)
+-	if rt.Main() != main || s.current() != lan || reads != 2 {
+-		t.Fatal("a repeated sync restarted something")
++	if _, err := rt.rtcAnswer(ctx, "offer"); err != errRTCOff {
++		t.Fatal("RTC direct active")
+ 	}
+-	// A Tailscale address typed in Settings is offered at once, with no
+-	// restart (Discord: Wakkana).
+-	stored = `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c1"},"network":{"tailnetAddress":"100.88.1.2"}}`
+-	s.Sync(ctx)
+-	if rt.Main() != main || s.current() != lan || !strings.Contains(lan.CandidatesJSON(), `"tailnet":["100.88.1.2","100.101.7.3"]`) {
+-		t.Fatalf("typed tailnet: %s", lan.CandidatesJSON())
++	if state, _ := s.Firewall(ctx, "state", nil); state.Val("running") != false {
++		t.Fatal("firewall running")
+ 	}
+-	// A rename re-registers.
+-	name = "Mac 2"
+ 	s.Sync(ctx)
+-	if rt.Main() == main || rt.Main().cfg.DeviceName != "Mac 2" || s.current() == lan || lan.Port() != 0 {
+-		t.Fatal("rename not applied")
++	if rt.Main() != main {
++		t.Fatal("duplicate settings restarted relay")
+ 	}
+-	// Plain pairing: the relay without LAN direct.
+-	stored = `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c1","e2eEncryption":false}}`
++	readErr = errors.New("unavailable")
+ 	s.Sync(ctx)
+-	if rt.Main() == nil || rt.Main().cfg.E2E || s.current() != nil || s.LANJSON() != "null" || s.LanFirewall() != nil {
+-		t.Fatal("plain")
++	if rt.Main() != nil || len(rt.retired) != 0 || main.Status().State != "stopped" || retired.Status().State != "stopped" || s.applied || s.key != "" {
++		t.Fatal("read failure did not stop and reset")
+ 	}
+-	// Off: everything stops.
+-	stored = `{"mobileRelay":{"enabled":false}}`
++	readErr = nil
+ 	s.Sync(ctx)
+-	if rt.Main() != nil || s.current() != nil {
+-		t.Fatal("off")
+-	}
+-
+-	// Node's sync op runs the same sync.
+-	stored = `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c3"}}`
+-	if rt.onSync == nil || rt.lanJSON == nil {
+-		t.Fatal("runtime not wired")
++	if rt.Main() == nil || rt.Main() == main {
++		t.Fatal("identical settings did not recover")
+ 	}
+-	rt.onSync(ctx)
+-	if rt.Main() == nil || rt.Main().cfg.ConnectCode != "c3" || s.current() == nil {
+-		t.Fatal("sync op")
++	st = parseObj(t, `{"mobileRelay":{"enabled":false}}`)
++	s.Sync(ctx)
++	if rt.Main() != nil || len(rt.retired) != 0 {
++		t.Fatal("disable failed")
+ 	}
+-
+-	// Close stops LAN direct; later syncs do nothing.
+-	lan = s.current()
+ 	s.Close()
+-	if lan.Port() != 0 {
+-		t.Fatal("LAN direct still up after Close")
+-	}
+-	stored = `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c4"}}`
++	st = parseObj(t, stored)
+ 	s.Sync(ctx)
+-	if s.current() != nil || rt.Main().cfg.ConnectCode != "c3" {
+-		t.Fatal("sync after Close")
++	if rt.Main() != nil {
++		t.Fatal("restarted after close")
+ 	}
++
+ }
+ 
+-func TestSyncerFirewallBridge(t *testing.T) {
+-	lanFixture(t)
+-	stored := `{"mobileRelay":{"enabled":true,"serverUrl":"http://127.0.0.1:1","connectCode":"c1"}}`
+-	rt := NewRuntime(RuntimeConfig{})
+-	t.Cleanup(rt.Close)
+-	s := NewSyncer(SyncerConfig{Relay: rt, Settings: func(context.Context) (*jsonx.Object, error) { return parseObj(t, stored), nil }})
+-	t.Cleanup(s.Close)
+-	ctx := context.Background()
+-	out, _ := s.Firewall(ctx, "state", nil)
+-	if string(jsonx.Marshal(out)) != `{"running":false}` {
+-		t.Fatalf("idle %s", jsonx.Marshal(out))
+-	}
+-	s.Sync(ctx)
+-	out, _ = s.Firewall(ctx, "state", nil)
+-	inst, _ := out.Val("instance").(float64)
+-	if out.Val("running") != true || out.Val("port") != float64(s.current().Port()) || inst == 0 || out.Val("execPath") != lanExecPath() {
+-		t.Fatalf("state %s", jsonx.Marshal(out))
+-	}
+-	set := func(args string) any {
+-		o, _ := s.Firewall(ctx, "set", parseObj(t, args))
+-		return o.Val("stored")
+-	}
+-	if set(`{"instance":`+jsonx.FormatNumber(inst+1)+`,"found":"windows"}`) != false {
+-		t.Fatal("stale instance stored")
+-	}
+-	if set(`{"instance":"x","found":"windows"}`) != false {
+-		t.Fatal("bad instance stored")
+-	}
+-	if set(`{"instance":`+jsonx.FormatNumber(inst)+`,"found":"windows"}`) != true {
+-		t.Fatal("not stored")
+-	}
+-	if got := string(jsonx.Marshal(s.LanFirewall())); got != `{"name":"windows","port":`+strconv.Itoa(s.current().Port())+`}` {
+-		t.Fatalf("lanFirewall %s", got)
++func TestRelayOnlyConfig(t *testing.T) {
++	rt := offlineRuntime(t)
++	good := parseObj(t, `{"serverUrl":"https://relay.invalid:443/path","connectCode":"main","e2eEncryption":true,"retiredCodes":["old"]}`)
++	for _, raw := range []string{
++		`{"serverUrl":"http://relay.invalid","e2eEncryption":true}`, `{"serverUrl":"https://relay.invalid","e2eEncryption":false}`,
++		`{"serverUrl":"https://relay.invalid","e2eEncryption":null}`, `{"serverUrl":"https://relay.invalid","e2eEncryption":"true"}`,
++		`{"serverUrl":"https://user@relay.invalid","e2eEncryption":true}`, `{"serverUrl":"https://","e2eEncryption":true}`,
++		`{"serverUrl":"wss://relay.invalid","e2eEncryption":true}`, `{"serverUrl":"https://relay.invalid?x","e2eEncryption":true}`,
++	} {
++		bad := parseObj(t, raw)
++		bad.Set("enabled", true)
++		bad.Set("connectCode", "main")
++		st := jsonx.NewObject()
++		st.Set("mobileRelay", bad)
++		if cfg, key := SyncConfig(st, "", "", syncNow); cfg != nil || key != "null" {
++			t.Fatalf("accepted %s", raw)
++		}
++		rt.Apply(good)
++		main := rt.Main()
++		if main == nil || !main.cfg.E2E || len(rt.retired) != 1 {
++			t.Fatal("valid config rejected")
++		}
++		old := rt.retired[0]
++		rt.Apply(bad)
++		if rt.Main() != nil || len(rt.retired) != 0 || main.Status().State != "stopped" || old.Status().State != "stopped" {
++			t.Fatalf("unsafe apply %s", raw)
++		}
+ 	}
+-	// Anything but "windows" clears it, as in Node.
+-	if set(`{"instance":`+jsonx.FormatNumber(inst)+`,"found":"ufw"}`) != true || s.LanFirewall() != nil {
+-		t.Fatal("not cleared")
++	rt.Apply(good)
++	req := httptest.NewRequest("POST", NodeBridgePath, strings.NewReader(`{"op":"apply","config":{"serverUrl":"https://relay.invalid","connectCode":"c"}}`))
++	w := httptest.NewRecorder()
++	rt.ServeNode(w, req)
++	if w.Code != 400 || rt.Main() != nil {
++		t.Fatal("Node bypass")
+ 	}
+ }
+diff --git a/server-go/internal/mobilerelay/runtime.go b/server-go/internal/mobilerelay/runtime.go
+--- a/server-go/internal/mobilerelay/runtime.go
++++ b/server-go/internal/mobilerelay/runtime.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/coder/websocket"
+ 	"github.com/yetone/alma/server-go/internal/httpx"
+ 	"github.com/yetone/alma/server-go/internal/jsonx"
++	"github.com/yetone/alma/server-go/internal/settings"
+ 	"github.com/yetone/alma/server-go/internal/toolapproval"
+ 	"github.com/yetone/alma/server-go/internal/userquestion"
+ )
+@@ -100,9 +101,19 @@ func (rt *Runtime) Main() *Client {
+ 	return rt.main
+ }
+ 
++func validRelayConfig(cfg *jsonx.Object) bool {
++	serverURL, _ := cfg.Val("serverUrl").(string)
++	code, _ := cfg.Val("connectCode").(string)
++	return cfg.Val("e2eEncryption") == true && settings.SecureRelayURL(serverURL) && code != ""
++}
++
+ // Apply runs config (Node's MobileRelayConfig plus retiredCodes, deviceName
+ // and logFile), or stops everything for nil. The same config again is a no-op.
+ func (rt *Runtime) Apply(config *jsonx.Object) {
++	// Legacy Node apply requests must pass the same policy as stored settings.
++	if config != nil && !validRelayConfig(config) {
++		config = nil
++	}
+ 	key := "null"
+ 	if config != nil {
+ 		key = string(jsonx.Marshal([]any{config.Val("serverUrl"), config.Val("connectCode"), config.Val("registrationKey"),
+@@ -144,13 +155,14 @@ func (rt *Runtime) Apply(config *jsonx.Object) {
+ 	if rt.cfg.RelayHTTP != nil {
+ 		base.RelayHTTP = rt.cfg.RelayHTTP()
+ 	}
++	base.RelayHTTP = settings.RelayClient(base.RelayHTTP)
+ 	t := defaultTiming
+ 	if rt.cfg.timing != nil {
+ 		t = *rt.cfg.timing
+ 	}
+ 	mainCfg := base
+ 	mainCfg.ConnectCode = str("connectCode")
+-	mainCfg.E2E = config.Val("e2eEncryption") == true
++	mainCfg.E2E = true
+ 	mainCfg.OnStateChange = rt.notify
+ 	mainCfg.OnPushResult = rt.pushed
+ 	main := newClient(mainCfg, t)
+@@ -173,11 +185,11 @@ func (rt *Runtime) Apply(config *jsonx.Object) {
+ 		return
+ 	}
+ 	rt.main, rt.retired = main, retired
+-	rt.mu.Unlock()
+ 	main.Start()
+ 	for _, c := range retired {
+ 		c.Start()
+ 	}
++	rt.mu.Unlock()
+ 	extra := ""
+ 	if len(retired) > 0 {
+ 		extra = "(+" + jsonx.FormatNumber(float64(len(retired))) + " retired)"
+@@ -287,8 +299,13 @@ func (rt *Runtime) ServeNode(w http.ResponseWriter, r *http.Request) {
+ 	out := jsonx.NewObject()
+ 	switch in.Val("op") {
+ 	case "apply":
+-		cfg, _ := jsonx.AsObject(in.Val("config"))
+-		rt.Apply(cfg)
++		cfg, ok := jsonx.AsObject(in.Val("config"))
++		// Only the Go settings sync may start a client. A rejected downgrade stops it.
++		if !ok || !validRelayConfig(cfg) {
++			rt.Apply(nil)
++		}
++		httpx.Error(w, r, 400, "Use Go relay sync")
++		return
+ 	case "push":
+ 		frame, ok := jsonx.AsObject(in.Val("frame"))
+ 		out.Set("sent", ok && rt.Push(frame))
+@@ -323,17 +340,7 @@ func (h *bridgeHost) LAN(ctx context.Context) (string, error) {
+ 	if h.owner != nil && h.owner.lanJSON != nil {
+ 		return h.owner.lanJSON(), nil
+ 	}
+-	if h.rt == nil {
+-		return "null", nil
+-	}
+-	b := jsonx.NewObject()
+-	b.Set("op", "lan")
+-	out, err := h.rt(ctx, b)
+-	if err != nil {
+-		return "", err
+-	}
+-	s, _ := out.Val("json").(string)
+-	return s, nil
++	return "null", nil
+ }
+ 
+ // RTC answers the phone's WebRTC offer, sent over the relay.
+diff --git a/server-go/internal/server/g37_relaysync_test.go b/server-go/internal/server/g37_relaysync_test.go
+--- a/server-go/internal/server/g37_relaysync_test.go
++++ b/server-go/internal/server/g37_relaysync_test.go
+@@ -7,16 +7,14 @@ import (
+ 	"github.com/yetone/alma/server-go/internal/router"
+ )
+ 
+-// G37: Node is told the Go server syncs the relay settings, unless the
+-// group is off or ALMA_NODE_RELAY_SYNC=1 keeps the sync in Node.
+-func TestRelayChildEnvG37(t *testing.T) {
++func TestRelayOnlyChildEnv(t *testing.T) {
+ 	env := []string{"A=1", "ALMA_GO_RELAY_SYNC=stale", "ALMA_GO_MOBILE_RELAY_URL=stale"}
+ 	want := []string{"A=1", "ALMA_GO_MOBILE_RELAY_URL=http://127.0.0.1:23001", "ALMA_GO_RELAY_SYNC=1"}
+ 	if got := relayChildEnv(env, router.New(""), 23001); !reflect.DeepEqual(got, want) {
+ 		t.Fatalf("on: %v", got)
+ 	}
+-	t.Setenv(relaySyncKill, "1")
+-	if got := relayChildEnv(env, router.New(""), 23001); !reflect.DeepEqual(got, want[:2]) {
++	t.Setenv("ALMA_NODE_RELAY_SYNC", "1")
++	if got := relayChildEnv(env, router.New(""), 23001); !reflect.DeepEqual(got, want) {
+ 		t.Fatalf("kill switch: %v", got)
+ 	}
+ 	if got := relayChildEnv(env, router.New("-mobile-relay"), 23001); !reflect.DeepEqual(got, []string{"A=1"}) {
+diff --git a/server-go/internal/server/relay.go b/server-go/internal/server/relay.go
+--- a/server-go/internal/server/relay.go
++++ b/server-go/internal/server/relay.go
+@@ -3,7 +3,6 @@ package server
+ import (
+ 	"context"
+ 	"net/http"
+-	"os"
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
+@@ -16,18 +15,7 @@ import (
+ 	"github.com/yetone/alma/server-go/internal/router"
+ )
+ 
+-// relaySyncKill keeps the relay config and LAN direct in Node (G37).
+-const relaySyncKill = "ALMA_NODE_RELAY_SYNC"
+-
+-// relaySyncOn: the Go server reads the relay settings and runs the relay
+-// clients and LAN direct itself (G37, mobilerelay.Syncer).
+-func relaySyncOn(r *router.Registry) bool {
+-	return r.Enabled(mobilerelay.Group) && os.Getenv(relaySyncKill) != "1"
+-}
+-
+-// relayChildEnv tells Node (ALMA_GO_MOBILE_RELAY_URL) that the Go server
+-// owns the mobile relay connection (B17), and (ALMA_GO_RELAY_SYNC) that it
+-// computes the config and runs LAN direct as well (G37).
++// The child must never start its own mobile relay or LAN direct listener.
+ func relayChildEnv(env []string, r *router.Registry, port int) []string {
+ 	out := env[:0:0]
+ 	for _, kv := range env {
+@@ -37,22 +25,11 @@ func relayChildEnv(env []string, r *router.Registry, port int) []string {
+ 	}
+ 	if r.Enabled(mobilerelay.Group) {
+ 		out = append(out, "ALMA_GO_MOBILE_RELAY_URL=http://127.0.0.1:"+strconv.Itoa(port))
+-	}
+-	if relaySyncOn(r) {
+ 		out = append(out, "ALMA_GO_RELAY_SYNC=1")
+ 	}
+ 	return out
+ }
+ 
+-// relaySyncWritten is restartSettingsDependents' relay line (G37): a write
+-// that carries a mobileRelay section (or renames this computer) syncs.
+-func (s *Server) relaySyncWritten(_, current *jsonx.Object) {
+-	if s.RelaySync == nil || !jsonx.Truthy(current.Val("mobileRelay")) {
+-		return
+-	}
+-	go s.RelaySync.Sync(context.Background())
+-}
+-
+ // relayLiveFirewall puts Go's LAN direct firewall into a live status (Node
+ // has no LAN direct under G37, so its answer says null).
+ func (s *Server) relayLiveFirewall(live *jsonx.Object) *jsonx.Object {
+@@ -74,9 +51,8 @@ func (s *Server) dialNodeWS(ctx context.Context, path string) (*websocket.Conn,
+ 	return websocket.Dial(ctx, "ws://"+addr+path, &websocket.DialOptions{HTTPHeader: h})
+ }
+ 
+-// newRelaySyncer is the G37 sync: the relay settings read and applied here,
+-// LAN direct included.
+-func (s *Server) newRelaySyncer(port int) *mobilerelay.Syncer {
++// newRelaySyncer keeps the Go runtime bound to the stored settings.
++func (s *Server) newRelaySyncer() *mobilerelay.Syncer {
+ 	return mobilerelay.NewSyncer(mobilerelay.SyncerConfig{
+ 		Relay:    s.Relay,
+ 		Settings: s.Settings.Stored,
+@@ -87,9 +63,7 @@ func (s *Server) newRelaySyncer(port int) *mobilerelay.Syncer {
+ 			}
+ 			return health.ResolveDeviceName(raw, health.AutoDeviceName())
+ 		},
+-		LogFile:      filepath.Join(s.cfg.DataDir, "logs", "mobile-relay.log"),
+-		LocalAddr:    "127.0.0.1:" + strconv.Itoa(port),
+-		DeclinedPath: filepath.Join(s.cfg.DataDir, "lan-firewall-tailnet-declined"),
++		LogFile: filepath.Join(s.cfg.DataDir, "logs", "mobile-relay.log"),
+ 	})
+ }
+ 
+diff --git a/server-go/internal/server/server.go b/server-go/internal/server/server.go
+--- a/server-go/internal/server/server.go
++++ b/server-go/internal/server/server.go
+@@ -427,6 +427,10 @@ func New(cfg Config) *Server {
+ 	ownports.Add(cfg.PublicPort)
+ 	cfg.Child.Env = append(cfg.Child.Env, "ALMA_GO_BRIDGE_SECRET="+s.Secret)
+ 	s.Registry = router.New(cfg.Routes)
++	// The pure Node proxy and group exclusions bypass relay policy.
++	if !s.Registry.Enabled(mobilerelay.Group) || !s.Registry.Enabled(settings.Group) || !s.Registry.Enabled(iabhost.Group) {
++		s.Registry = router.New("all")
++	}
+ 	s.Decisions = cfg.Decisions
+ 	cfg.Child.Env = decisionChildEnv(cfg.Child.Env)
+ 	cfg.Child.Env = mcpChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
+@@ -1593,9 +1597,7 @@ func New(cfg Config) *Server {
+ 			Approvals: s.Approvals,
+ 			Pushed:    pushed,
+ 		})
+-		if relaySyncOn(r) {
+-			s.RelaySync = s.newRelaySyncer(cfg.PublicPort) // G37: relay.go
+-		}
++		s.RelaySync = s.newRelaySyncer()
+ 	}
+ 	// B19: Node's TelegramBot keeps its brain; its Bot API requests and its
+ 	// getUpdates poll run here (the wire is served only while the group is on).
+@@ -2023,13 +2025,13 @@ func New(cfg Config) *Server {
+ 		}
+ 	}
+ 	if s.RelaySync != nil {
+-		// G37: restartSettingsDependents' relay line.
+-		prev := s.Settings.AfterWrite
+-		s.Settings.AfterWrite = func(previous, current *jsonx.Object) {
++		// Re-read the committed row before replying, including on reset.
++		prev := s.Settings.OnWrite
++		s.Settings.OnWrite = func() {
+ 			if prev != nil {
+-				prev(previous, current)
++				prev()
+ 			}
+-			s.relaySyncWritten(previous, current)
++			s.RelaySync.Sync(context.Background())
+ 		}
+ 	}
+ 	{
+@@ -3773,6 +3775,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	err := rt.Handler(w, r, body, over)
+ 	if errors.Is(err, httpx.ErrDefer) {
++		if (rt.Group == mobilerelay.Group || rt.Group == settings.Group) && r.Method != http.MethodGet && r.Method != http.MethodHead {
++			httpx.Error(w, r, http.StatusBadRequest, "Go relay policy requires a valid settings request")
++			return
++		}
+ 		if s.herdrDeferNotFound(w, r, body, over) { // G401: Node mounts no herdr route
+ 			return
+ 		}
+diff --git a/server-go/internal/settings/service.go b/server-go/internal/settings/service.go
+--- a/server-go/internal/settings/service.go
++++ b/server-go/internal/settings/service.go
+@@ -18,6 +18,8 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"net/http"
++	"net/url"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -177,12 +179,39 @@ func (s *Service) Get(w http.ResponseWriter, r *http.Request, _ []byte, _ bool)
+ 	return nil
+ }
+ 
++// The relay client converts https:// to wss:// and appends /agent.
++func SecureRelayURL(raw string) bool {
++	u, err := url.Parse(raw)
++	return err == nil && strings.HasPrefix(raw, "https://") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "?#")
++}
++
++// RelayClient preserves proxy and TLS settings but forbids redirecting
++// a WebSocket upgrade or a request containing relay credentials.
++func RelayClient(hc *http.Client) *http.Client {
++	if hc == nil {
++		hc = http.DefaultClient
++	}
++	client := *hc
++	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	return &client
++}
++
+ // Put is PUT /api/settings.
+ func (s *Service) Put(w http.ResponseWriter, r *http.Request, body []byte, over bool) error {
+ 	incoming, ok := httpx.JSONBody(r, body, over)
+ 	if !ok {
+ 		return errDefer
+ 	}
++	if relay, ok := jsonx.AsObject(incoming.Val("mobileRelay")); ok {
++		raw, _ := relay.Val("serverUrl").(string)
++		if (relay.Has("serverUrl") && !SecureRelayURL(raw)) || (relay.Has("e2eEncryption") && relay.Val("e2eEncryption") != true) {
++			httpx.Error(w, r, 400, "Mobile relay requires HTTPS and E2E encryption")
++			return nil
++		}
++	} else if incoming.Val("mobileRelay") != nil {
++		httpx.Error(w, r, 400, "Invalid mobile relay settings")
++		return nil
++	}
+ 	db, err := s.db()
+ 	if err != nil {
+ 		return err
+@@ -206,11 +235,6 @@ func (s *Service) Put(w http.ResponseWriter, r *http.Request, body []byte, over
+ 	}
+ 	defer tx.Rollback()
+ 
+-	// Node computes this before reading the row, from the INCOMING body.
+-	rebuild, err := needsEmbeddingRebuild(ctx, tx, incoming)
+-	if err != nil {
+-		return err
+-	}
+ 	existing, err := readStored(ctx, tx)
+ 	if errors.Is(err, errDefer) {
+ 		return err
+@@ -222,6 +246,24 @@ func (s *Service) Put(w http.ResponseWriter, r *http.Request, body []byte, over
+ 	if existing == nil {
+ 		existing = jsonx.NewObject()
+ 	}
++	if relay, ok := jsonx.AsObject(incoming.Val("mobileRelay")); ok {
++		old, _ := jsonx.AsObject(existing.Val("mobileRelay"))
++		// Only the dedicated routes can rotate a pairing. Reject stale
++		// snapshots that would restore a disclosed code, too.
++		changed := func(key string) bool {
++			return relay.Has(key) && string(jsonx.Marshal(relay.Val(key))) != string(jsonx.Marshal(old.Val(key)))
++		}
++		upgrade := relay.Has("e2eEncryption") && old.Has("e2eEncryption") && old.Val("e2eEncryption") != true
++		if upgrade || changed("connectCode") || changed("retiredCodes") {
++			httpx.Error(w, r, 400, "Reconfigure pairing via /api/mobile-relay/enable")
++			return nil
++		}
++	}
++	// Node computes this, from the INCOMING body.
++	rebuild, err := needsEmbeddingRebuild(ctx, tx, incoming)
++	if err != nil {
++		return err
++	}
+ 	previous := jsonx.DeepClone(existing).(*jsonx.Object)
+ 	merged := mergeForUpdate(existing, incoming)
+ 	switched, err := noteVectorModel(ctx, tx, previous, merged)
+diff --git a/server-go/internal/settings/service_test.go b/server-go/internal/settings/service_test.go
+--- a/server-go/internal/settings/service_test.go
++++ b/server-go/internal/settings/service_test.go
+@@ -301,3 +301,37 @@
+ 		needs(t, r, "GET", "", false)
+ 	})
+ }
++
++func TestRelayOnlySettings(t *testing.T) {
++	s := &Service{}
++	for _, raw := range []string{`{"serverUrl":"http://relay.invalid"}`, `{"serverUrl":null}`, `{"e2eEncryption":false}`, `{"e2eEncryption":null}`, `{"e2eEncryption":"false"}`, `{"e2eEncryption":0}`} {
++		w := httptest.NewRecorder()
++		r := httptest.NewRequest("PUT", "/api/settings", nil)
++		r.Header.Set("Content-Type", "application/json")
++		err := s.Put(w, r, []byte(`{"mobileRelay":`+raw+`}`), false)
++		if err != nil || w.Code != 400 {
++			t.Fatalf("downgrade %s: %d, %v", raw, w.Code, err)
++		}
++	}
++}
++
++func TestRelayOnlySettingsPairing(t *testing.T) {
++	r := newRig(t, true)
++	if _, err := r.db.Exec(`INSERT INTO app_settings VALUES ('default', ?, 'x', 'x')`, `{"mobileRelay":{"enabled":true,"connectCode":"plain","e2eEncryption":false}}`); err != nil {
++		t.Fatal(err)
++	}
++	put := func(section string, status int) {
++		t.Helper()
++		w, err := r.do(t, r.svc.Put, "PUT", `{"mobileRelay":`+section+`}`)
++		if err != nil || w.Code != status {
++			t.Fatalf("%s: %v %d %s", section, err, w.Code, w.Body)
++		}
++	}
++	put(`{"e2eEncryption":true}`, 400)
++	put(`{"enabled":false}`, 200)
++	put(`{"e2eEncryption":true,"connectCode":"plain"}`, 400)
++	put(`null`, 200)
++	put(`{"serverUrl":"https://r.test","enabled":true,"connectCode":"plain"}`, 400)
++	put(`{"retiredCodes":[{"code":"plain","at":1000000000000}]}`, 400)
++	put(`{"serverUrl":"https://r.test"}`, 200)
++}
