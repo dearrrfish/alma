@@ -1,0 +1,166 @@
+{
+  "schema": 1,
+  "title": "ask_human 上游同步敏感接入点",
+  "notes": [
+    "pattern 使用 fnmatch 语义，* 可跨目录匹配，比较区分大小写。",
+    "命中表示上游改动了本 fork 接线所在的文件，需要人工复核，不等同于冲突。",
+    "本清单只描述路径与原因，不绑定具体提交；其他任务可直接读取 entries。"
+  ],
+  "entries": [
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/server/server.go",
+      "reason": "请求入口、Origin Guard、决策路由与生命周期接线所在"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/server/lazy.go",
+      "reason": "惰性路由启动，未登记路由组不启动 Node"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/router/router.go",
+      "reason": "路由组开关，关闭后落到未知路由或代理路径"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/cmd/alma-server/main.go",
+      "reason": "主服务启动、监听与全局写时限"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/mobilerelay/*",
+      "reason": "Relay/LAN 转发与共享 WS 订阅范围，决定提问与作答的凭据隔离"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/idempotent/idempotent.go",
+      "reason": "幂等 recorder 不支持 Unwrap 且去除取消，决策路径必须排除"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/mcpclient/manager.go",
+      "reason": "Alma 工具调用时限与 stdio 连接复用"
+    },
+    {
+      "area": "Go 主服务",
+      "pattern": "server-go/internal/turns/mcp.go",
+      "reason": "Go turn 的 MCP 会话上下文与线程标识透传"
+    },
+    {
+      "area": "Go 构建",
+      "pattern": "server-go/go.mod",
+      "reason": "Go 工具链与模块依赖版本"
+    },
+    {
+      "area": "Go 构建",
+      "pattern": "server-go/go.sum",
+      "reason": "模块校验和，与 go.mod 一同决定离线构建可用性"
+    },
+    {
+      "area": "Go 契约",
+      "pattern": "server-go/contract/*",
+      "reason": "契约测试，决策接口的回归基线"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/main.go",
+      "reason": "桌面进程入口，承载新的控制器与模式注册"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/app.go",
+      "reason": "根 App 与单一 Store 的持有位置"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/qw_qc.go",
+      "reason": "Quick Chat 窗口创建，决策视图在其中的同进程子 App"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/w8_shell.go",
+      "reason": "shell 模式接线，决定窗口生命周期与模式切换"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/sidebar.go",
+      "reason": "侧栏与工作区面板接线"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/hds_sidebar.go",
+      "reason": "侧栏辅助接线"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/view.go",
+      "reason": "主视图渲染与模式分发"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/menus_tray.go",
+      "reason": "菜单与托盘项注册"
+    },
+    {
+      "area": "桌面接线",
+      "pattern": "desktop-native/internal/app/settings_general.go",
+      "reason": "设置页通用项，决策相关开关落点"
+    },
+    {
+      "area": "桌面焦点与输入",
+      "pattern": "desktop-native/internal/app/nt_route.go",
+      "reason": "多窗口焦点判断，决定弹窗是否抢焦点"
+    },
+    {
+      "area": "桌面焦点与输入",
+      "pattern": "desktop-native/internal/app/ux15_keys.go",
+      "reason": "输入快捷键，可能与本功能的按键冲突"
+    },
+    {
+      "area": "桌面焦点与输入",
+      "pattern": "desktop-native/internal/app/settings_keybindings.go",
+      "reason": "编辑器快捷键设置项"
+    },
+    {
+      "area": "桌面通知",
+      "pattern": "desktop-native/internal/app/hdn_notify.go",
+      "reason": "通知动作与 activation-token 处理"
+    },
+    {
+      "area": "桌面 API",
+      "pattern": "desktop-native/internal/api/*",
+      "reason": "桌面与服务之间的接口层，决策 WS 与快照同步所在"
+    },
+    {
+      "area": "打包与启动",
+      "pattern": "desktop-native/internal/sidecar/*",
+      "reason": "父子通道、命令覆盖与打包启动方式"
+    },
+    {
+      "area": "打包与启动",
+      "pattern": "desktop-native/cmd/almapack/*",
+      "reason": "打包逻辑，决定独立可执行文件与资源路径"
+    },
+    {
+      "area": "文案",
+      "pattern": "shared/locales/*.json",
+      "reason": "共享文案，新增字符串需要各语言一致"
+    },
+    {
+      "area": "文案",
+      "pattern": "desktop-native/internal/i18n/locales/*.json",
+      "reason": "桌面文案，决策卡片与设置项新增字符串所在"
+    },
+    {
+      "area": "Node 侧",
+      "pattern": "electron/mcp-client.ts",
+      "reason": "Node MCP 桥与内置 Agent 的工具调用路径"
+    },
+    {
+      "area": "本 fork 资产",
+      "pattern": "scripts/ask-human/*",
+      "reason": "本 fork 的隔离回归脚本，上游不应改动"
+    }
+  ]
+}

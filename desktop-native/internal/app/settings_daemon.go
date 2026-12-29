@@ -362,7 +362,7 @@ func (a *App) daemonEnableHandoff(ops daemonController, holder *atomic.Pointer[s
 		_ = ops.uninstall()
 		ops.waitPortFree(port, 3*time.Second)
 		if hadOwned {
-			if restored, rerr := ops.startOwned(context.Background(), port, func(s *sidecar.Server) {
+			if restored, rerr := ops.startOwned(a.ctx, port, func(s *sidecar.Server) {
 				if holder != nil {
 					holder.Store(s)
 				}
@@ -379,7 +379,13 @@ func (a *App) daemonEnableHandoff(ops daemonController, holder *atomic.Pointer[s
 	}
 
 	if holder != nil {
-		holder.Store(&sidecar.Server{BaseURL: base, Port: port, Owned: false, Daemon: true})
+		next := &sidecar.Server{BaseURL: base, Port: port, Daemon: true}
+		if old := holder.Swap(next); old != nil && old.Daemon {
+			old.Stop()
+		}
+		if a.ctx != nil {
+			next.AttachDaemonDecisions(a.ctx)
+		}
 	}
 	log.Printf("daemon: live handoff complete; attached to background daemon on %s", base)
 	a.daemonReattach(prevBase, base)
@@ -397,9 +403,12 @@ func (a *App) daemonDisableHandoff(ops daemonController, holder *atomic.Pointer[
 			log.Printf("daemon: uninstalled stopped background service; keeping existing app-owned sidecar on %s", cur.BaseURL)
 			return nil
 		}
+		if cur := holder.Load(); cur != nil && cur.Daemon {
+			cur.Stop()
+		}
 	}
 	ops.waitPortFree(port, 5*time.Second)
-	s, err := ops.startOwned(context.Background(), port, func(s *sidecar.Server) {
+	s, err := ops.startOwned(a.ctx, port, func(s *sidecar.Server) {
 		if holder != nil {
 			holder.Store(s)
 		}

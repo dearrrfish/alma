@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { describe, expect, test, vi } from 'vitest';
 
 // Mock Electron's app module before importing mcp-client
@@ -24,7 +26,7 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
     StreamableHTTPClientTransport: vi.fn(),
 }));
 
-import { toDnsFormat, sanitizeMCPToolName, buildMCPToolId, normalizeMCPToolArgs, mcpSessionFetch } from './mcp-client';
+import { mcpClientManager, toDnsFormat, sanitizeMCPToolName, buildMCPToolId, normalizeMCPToolArgs, mcpSessionFetch } from './mcp-client';
 import { runInLlmSession } from './llm-session';
 
 describe('toDnsFormat', () => {
@@ -169,4 +171,43 @@ describe('mcpSessionFetch (Discord: xinmm)', () => {
         expect(seen[1].get('x-magpie-session')).toBe('th-1');
         expect(seen[1].get('a')).toBe('b');
     });
+});
+
+test('aborting a decision closes the outstanding HTTP bridge request', async () => {
+    const server = createServer();
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('expected loopback TCP');
+        const manager = Object.create(Object.getPrototypeOf(mcpClientManager));
+        manager.goMCP = { url: `http://127.0.0.1:${address.port}`, secret: 'test' };
+        manager.servers = new Map([['alma-ask-human', { decisionAdapter: true, tools: [] }]]);
+        const controller = new AbortController();
+        const received = once(server, 'request');
+        const pending = manager.callTool('alma-ask-human', 'ask_human', {}, controller.signal);
+        const [req, res] = await received;
+        expect(req.url).toBe('/__alma_go/mcp');
+        const closed = once(res, 'close');
+        req.resume();
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ code: 'ABORT_ERR' });
+        await closed;
+        expect(res.writableEnded).toBe(false);
+    } finally {
+        server.closeAllConnections();
+        server.close();
+    }
+});
+
+test('only the registered decision tool forwards the agent abort to Go', async () => {
+    const manager = Object.create(Object.getPrototypeOf(mcpClientManager));
+    manager.goMCP = {};
+    manager.servers = new Map([['alma-ask-human', { decisionAdapter: true, tools: [] }], ['other', { tools: [] }]]);
+    manager.goCall = vi.fn(async () => ({ result: {} }));
+    const signal = new AbortController().signal;
+    await manager.callTool('alma-ask-human', 'ask_human', {}, signal);
+    await manager.callTool('alma-ask-human', 'echo', {}, signal);
+    await manager.callTool('other', 'ask_human', {}, signal);
+    expect(manager.goCall.mock.calls.map((call: unknown[]) => call[2])).toEqual([signal, undefined, undefined]);
 });

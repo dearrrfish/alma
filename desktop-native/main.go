@@ -6,7 +6,6 @@
 package main
 
 import (
-	"context"
 	"log"
 	"os"
 	"runtime"
@@ -123,7 +122,7 @@ func main() {
 		go func() {
 			env := sync.OnceValue(app.SafeStorageEnv) // ss_server_key.go: the secrets table's keychain key
 			go env()                                  // asked now, waited for only when the server starts
-			s, err := sidecar.StartWith(context.Background(), sidecar.Options{
+			s, err := sidecar.StartWith(a.BackendContext(), sidecar.Options{
 				Attach:          true,
 				Output:          app.Fa6LogOutput(),
 				EnvLater:        env,
@@ -138,6 +137,7 @@ func main() {
 				return
 			}
 			server.Store(s)
+			win.Post(func() { a.StartDecisions(&server) })
 			a.Connect(s.BaseURL)
 			a.Gd1Launch()
 			a.ServerProblem(s.Problem) // server_problem.go: an update left the old server, or none
@@ -148,7 +148,7 @@ func main() {
 		app.Gb1Flush()   // gb1_posthog.go: send what is queued, ≤2s
 		a.Close()
 		app.LocalFlush() // and what closing changed
-		if s := server.Load(); s != nil && s.Owned {
+		if s := server.Load(); s != nil && (s.Owned || s.Daemon) {
 			s.Stop()
 		}
 	})

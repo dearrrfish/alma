@@ -43,6 +43,7 @@ type Server struct {
 	stopping bool
 	settled  bool    // StartWith returned: BaseURL is in use (fa6_claim.go)
 	fa6      fa6Proc // fa6_supervise.go: exit, job object
+	decision decState
 }
 
 // Healthy reports whether a backend answers on base.
@@ -110,7 +111,7 @@ func StartWith(ctx context.Context, opts Options) (*Server, error) {
 		fa6ReapOrphan(ctx, base, port)                                       // fa6_supervise.go: ours, left by a crash
 		if attach, isDaemon := fa6ClaimInfo(ctx, base, port, opts); attach { // fa6_claim.go: daemon, ours left by an update, or someone else's
 			fa6DropPathJob() // fa6_path.go: no server to start, no PATH to fix
-			return &Server{BaseURL: base, Port: port, Daemon: isDaemon, settled: true}, nil
+			return attachServer(ctx, base, port, isDaemon), nil
 		}
 	}
 	if fa6Held(port) {
@@ -249,6 +250,7 @@ func (s *Server) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopping = true
+	s.stopDecisionsLocked() // decision_server.go
 	if s.cmd == nil || s.cmd.Process == nil {
 		return
 	}

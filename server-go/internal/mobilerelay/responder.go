@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/decision"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/relaye2e"
 )
@@ -424,6 +425,12 @@ func (r *Responder) openHTTPRequestLocked(req *jsonx.Object) func() {
 		var resBody io.ReadCloser
 		pathOnly, _, _ := strings.Cut(path, "?")
 		switch {
+		case decision.IsPath(pathOnly):
+			// Refused before anything is forwarded: a tunnel's request
+			// reaches the local server from 127.0.0.1, which is exactly
+			// what the decision service accepts.
+			resHeaders = jsonHeaders()
+			status, resBody = http.StatusForbidden, io.NopCloser(strings.NewReader(`{"error":"`+DecisionRefusal+`"}`))
 		case method == "GET" && pathOnly == lanInfoPath:
 			text := "null"
 			if r.cfg.Host != nil {
@@ -546,6 +553,12 @@ func bodyOrNil(hasBody bool, whole []byte) []byte {
 	return whole
 }
 
+// DecisionRefusal is what a tunnel answers a request for the ask_human
+// decision service. A person answers those on the computer itself, and the
+// desktop's answer capability never crosses a tunnel: a forwarded request
+// looks local to the server, so it has to be refused here.
+const DecisionRefusal = "Ask-human decisions are answered on this computer; they are not available over a relay, LAN or team connection"
+
 func jsonHeaders() *jsonx.Object {
 	h := jsonx.NewObject()
 	h.Set("content-type", "application/json")
@@ -557,6 +570,10 @@ func jsonHeaders() *jsonx.Object {
 func (r *Responder) openSocket(id, path string) {
 	if msg := wsURLError(path); msg != "" {
 		r.send(frameOf("t", "werr", "id", id, "message", msg))
+		return
+	}
+	if decision.IsPath(path) {
+		r.send(frameOf("t", "werr", "id", id, "message", DecisionRefusal))
 		return
 	}
 	handoff := path == HandoffApprovalWSPath || path == HandoffQuestionWSPath

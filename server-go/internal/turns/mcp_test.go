@@ -25,6 +25,8 @@ type fakeMCP struct {
 	mu    sync.Mutex
 	calls []string // tool + " " + JSON args
 	reads []string
+	// threads is the Alma thread each CallTool named (mcpclient.ThreadIDFrom).
+	threads []string
 	// result answers CallTool (a JSON text); err fails it; block waits for ctx.
 	result string
 	err    error
@@ -35,6 +37,7 @@ type fakeMCP struct {
 func (f *fakeMCP) CallTool(ctx context.Context, server, tool string, args any, hasArgs bool) (any, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, server+"/"+tool+" "+jsonx.MarshalString(args))
+	f.threads = append(f.threads, mcpclient.ThreadIDFrom(ctx))
 	res, err, block := f.result, f.err, f.block
 	f.mu.Unlock()
 	if block {
@@ -136,6 +139,37 @@ func TestMCPDirectCall(t *testing.T) {
 	}
 	if len(fin.Rearview) != 1 || fin.Rearview[0] != (nodebridge.RearviewVisit{Tool: "srv__echo", Mark: "\u2713"}) {
 		t.Fatalf("rearview = %+v", fin.Rearview)
+	}
+}
+
+// The decision Adapter is told the turn's real ThreadID — not the session id
+// the turn's model calls name (x-session-id), which Node may synthesize for a
+// subagent.
+func TestMCPDirectDecisionThreadID(t *testing.T) {
+	b := newFakeBridge()
+	h := &fakeMCP{result: `{"content":[{"type":"text","text":"{}"}]}`, view: mcpView(t)}
+	b.mcp = h
+	argsJSON, _ := json.Marshal(`{}`)
+	l := &llm{script: []func(http.ResponseWriter, http.Flusher){
+		sse(chunk(`{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"alma-ask-human__ask_human","arguments":`+string(argsJSON)+`}}]}`, ""),
+			chunk(`{}`, "tool_calls")),
+		sse(chunk(`{"role":"assistant","content":"done"}`, ""), chunk(`{}`, "stop")),
+	}}
+	_, fin := startTurn(t, l, b, &fakeThreads{}, func(p map[string]any) {
+		p["threadId"] = "th-real"
+		p["requestHeaders"] = map[string]any{"x-session-id": "sess-synth"}
+		p["mcpDirect"] = defaultDirect
+		p["tools"] = []any{map[string]any{
+			"name": "alma-ask-human__ask_human", "type": "function",
+			"mcp":         map[string]any{"server": "alma-ask-human", "tool": "ask_human"},
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}},
+		}}
+	})
+	if fin.Outcome == nil {
+		t.Fatalf("finish = %+v", fin)
+	}
+	if len(h.calls) != 1 || len(h.threads) != 1 || h.threads[0] != "th-real" {
+		t.Fatalf("calls = %v, threads = %v (want the turn's ThreadID, not the x-session-id header)", h.calls, h.threads)
 	}
 }
 

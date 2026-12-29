@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/decision"
 	"github.com/yetone/alma/server-go/internal/httpx"
 	"github.com/yetone/alma/server-go/internal/jsonx"
+	"github.com/yetone/alma/server-go/internal/mobilerelay"
 	"github.com/yetone/alma/server-go/internal/proxy"
 	"github.com/yetone/alma/server-go/internal/team"
 )
@@ -175,6 +177,13 @@ func (l *listener) reportPresence() (string, error) {
 
 func (l *listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del(SecretHeader) // only Go sets it, on the way to Node
+	if decisionPath(r) {
+		// The ask_human decision service belongs to the computer's own
+		// desktop: a team member's request is refused here, before
+		// anything forwards it to the local API.
+		sendError(w, r, http.StatusForbidden, mobilerelay.DecisionRefusal)
+		return
+	}
 	if isUpgrade(r) {
 		l.upgrade(w, r)
 		return
@@ -240,6 +249,15 @@ var noContentETag = httpx.ETag([]byte("No Content"))
 // hasBody is type-is's hasBody: express.json reads (and may refuse) it.
 func hasBody(r *http.Request) bool {
 	return r.ContentLength != 0 || len(r.TransferEncoding) > 0
+}
+
+// decisionPath reports a request for the ask_human decision service.
+func decisionPath(r *http.Request) bool {
+	p := rawPath(r)
+	if p == "" {
+		p = r.URL.Path
+	}
+	return decision.IsPath(p)
 }
 
 // rawPath is the request target's path as sent ("" for absolute-form).

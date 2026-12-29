@@ -2130,6 +2130,9 @@ func (a *App) hdsRowFoldable(c *ui.Context, p *theme.Palette, sel hdsSel, cv her
 			}
 			return el
 		}
+		if sel.Host != nil && sel.Host.ID == herdr.LocalHostID && cv.Pane.ID != "" {
+			a.decisionBadge(c, p, herdr.PaneRoute(sel.Host.ID, cv.Pane.ID))
+		}
 		pr, _, hasPR := a.hdsPRFor(sel, cv.Tab.ID)
 		if l, ok := a.hdsLandedFor(sel, cv); ok && hdsLandedShown(l, hasPR) {
 			dimEl(line(ui.Row(c.Key("landed-line")).Shrink(0).AlignItems(ui.Center))).Children(func() {

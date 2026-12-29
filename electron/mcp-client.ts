@@ -96,6 +96,7 @@ interface MCPServerInstance {
     subscribedResources: Set<string>;
     supportsResourceSubscription: boolean;
     initialized: boolean;
+    decisionAdapter?: boolean;
     lastError?: string;
 }
 
@@ -367,19 +368,21 @@ class MCPClientManager extends EventEmitter {
                 subscribedResources: new Set(),
                 supportsResourceSubscription: s.supportsResourceSubscription === true,
                 initialized: s.initialized === true,
+                decisionAdapter: s.decisionAdapter === true,
                 ...(typeof s.lastError === 'string' ? { lastError: s.lastError } : {}),
             });
         }
         this.servers = next;
     }
 
-    private goCall(op: string, body: Record<string, unknown> = {}): Promise<any> {
+    private goCall(op: string, body: Record<string, unknown> = {}, signal?: AbortSignal): Promise<any> {
         const bridge = this.goMCP!;
         const payload = JSON.stringify({ op, ...body });
         return new Promise((resolve, reject) => {
             const req = http.request(
                 new URL('/__alma_go/mcp', bridge.url),
                 {
+                    signal,
                     method: 'POST',
                     agent: false,
                     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'X-Alma-Go-Secret': bridge.secret },
@@ -817,13 +820,14 @@ class MCPClientManager extends EventEmitter {
         }
     }
 
-    async callTool(serverName: string, toolName: string, args: any): Promise<any> {
+    async callTool(serverName: string, toolName: string, args: any, abortSignal?: AbortSignal): Promise<any> {
         // go-bridge(mcp): the arguments are healed here, the call runs in Go.
         if (this.goMCP) {
             const schema = this.servers.get(serverName)?.tools.find(t => t.name === toolName)?.inputSchema;
             // session: the chat the call is for, which Go's request names
             // as x-session-id / X-Magpie-Session (Discord: xinmm).
-            return (await this.goCall('callTool', { serverName, toolName, args: normalizeMCPToolArgs(schema, args), session: currentLlmSession() })).result;
+            const signal = this.servers.get(serverName)?.decisionAdapter && toolName === 'ask_human' ? abortSignal : undefined;
+            return (await this.goCall('callTool', { serverName, toolName, args: normalizeMCPToolArgs(schema, args), session: currentLlmSession() }, signal)).result;
         }
         const instance = this.servers.get(serverName);
         if (!instance || !instance.initialized) {
@@ -901,7 +905,7 @@ class MCPClientManager extends EventEmitter {
                 toolSet[toolId] = tool({
                     description: metadata.description,
                     inputSchema: zodSchema(inputSchema),
-                    execute: async args => {
+                    execute: async (args, options) => {
                         try {
                             // Preserve the full MCP result — image/audio/resource
                             // parts are routed to the model via toModelOutput
@@ -909,7 +913,7 @@ class MCPClientManager extends EventEmitter {
                             // text, which silently dropped screenshots coming
                             // back from MCP servers (e.g. Playwright, our
                             // computer-use bridge).
-                            const result = await this.callTool(serverName, mcpTool.name, args);
+                            const result = await this.callTool(serverName, mcpTool.name, args, options?.abortSignal);
                             return result;
                         } catch (error) {
                             return {

@@ -279,7 +279,12 @@ func (p *packer) x4PrintSignPlan() {
 		ent := filepath.Join(p.wt, "packaging", "entitlements.mac.plist")
 		app = filepath.Join(app, "Alma.app")
 		add("security find-identity -v -p codesigning   # must list %q", id)
-		add("codesign --force --sign %q --options runtime --timestamp --entitlements %s <each Mach-O file and code bundle in Alma.app/Contents/Resources, innermost first>", id, ent)
+		nested := "each Mach-O file and code bundle in Alma.app/Contents/Resources"
+		if p.gs1.goServer {
+			add("codesign --force --sign %q --options runtime --timestamp %s", id, filepath.Join(app, "Contents", "Resources", gs1Rel("darwin", gs1Adapter)))
+			nested += " except " + gs1Adapter
+		}
+		add("codesign --force --sign %q --options runtime --timestamp --entitlements %s <%s, innermost first>", id, ent, nested)
 		add("codesign --force --deep --sign %q --options runtime --timestamp --entitlements %s %s", id, ent, app)
 		add("codesign --verify --deep --strict --verbose=2 %s", app)
 		creds := "<notary credentials: unset>"
@@ -294,7 +299,7 @@ func (p *packer) x4PrintSignPlan() {
 		}
 	case "windows":
 		if sc := os.Getenv("ALMA_WIN_SIGN_COMMAND"); sc != "" {
-			add("ALMA_WIN_SIGN_COMMAND (not shown) for each of Alma.exe, the installer and its uninstaller, and the bundled Node, %s", p.fa6SignPlan())
+			add("ALMA_WIN_SIGN_COMMAND (not shown) for each of Alma.exe, the installer and its uninstaller, and the server executables %s", strings.Join(p.fa6SignPlan(), ", "))
 			break
 		}
 		cert := "<WIN_CSC_LINK/CSC_LINK: unset>"
@@ -305,7 +310,7 @@ func (p *packer) x4PrintSignPlan() {
 		if firstEnv("WIN_CSC_KEY_PASSWORD", "CSC_KEY_PASSWORD") != "" {
 			password = "<redacted>"
 		}
-		files := []string{p.fa6SignPlan(), filepath.Join(app, "Alma.exe")} // fa6_win.go: the bundled Node first
+		files := append(p.fa6SignPlan(), filepath.Join(app, "Alma.exe"))
 		if p.installer {
 			files = append(files, "<the uninstaller, as makensis writes it>", "<the NSIS installer>")
 		}

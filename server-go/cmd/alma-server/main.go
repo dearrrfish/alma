@@ -371,6 +371,8 @@ func main() {
 	env, dataDir := prepareDaemonEnv(context.Background(), env, o)
 	fixed, _ := strconv.Atoi(os.Getenv("ALMA_NODE_PORT"))
 
+	// Desktop authority comes from the parent pipe or a verified daemon lease.
+	decisions, closeDecisions := openDecisions(o.daemon, os.Getenv("ALMA_GO_ROUTES"), dataDir, port)
 	srv := server.New(server.Config{
 		PublicPort:   port,
 		Routes:       os.Getenv("ALMA_GO_ROUTES"),
@@ -378,6 +380,7 @@ func main() {
 		Daemon:       o.daemon,
 		ExecPath:     resolvedExecPath(),
 		BuildVersion: strings.TrimSpace(buildVersion),
+		Decisions:    decisions,
 		Child: nodechild.Config{
 			Node:   nodeBin(),
 			Script: nodeScript(),
@@ -445,6 +448,10 @@ func main() {
 	// meanwhile (bounded there). Requests in flight get 2 s; then whatever
 	// is still open (a stream) is closed. Shutdown does not wait for
 	// hijacked connections (WebSockets): they go with the process.
+	// The decision service goes first: it holds waits of minutes, and
+	// closing it releases them (and the desktop's lease) before Shutdown
+	// waits for the requests still in flight.
+	closeDecisions()
 	sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if hs.Shutdown(sctx) != nil {
 		_ = hs.Close()

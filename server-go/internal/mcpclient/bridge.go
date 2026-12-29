@@ -48,8 +48,18 @@ func (m *Manager) ServeBridge(w http.ResponseWriter, r *http.Request) {
 		}
 	case "callTool":
 		args, has := req.Get("args")
+		serverName, toolName := str("serverName"), str("toolName")
+		// Node's calls outlive a dropped socket (context.WithoutCancel above),
+		// except the decision Adapter's ask_human: the agent that made it
+		// stopping drops Node's bridge request, and that abort must reach the
+		// Adapter as notifications/cancelled (rpc.request sends it) so the
+		// human's card goes away with the caller.
+		callCtx := ctx
+		if m.isDecisionCall(serverName, toolName) {
+			callCtx = r.Context()
+		}
 		var res any
-		res, opErr = m.CallTool(WithSession(ctx, str("session")), str("serverName"), str("toolName"), args, has)
+		res, opErr = m.CallTool(WithSession(callCtx, str("session")), serverName, toolName, args, has)
 		if opErr == nil {
 			out.Set("result", res)
 		}

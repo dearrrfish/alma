@@ -26,6 +26,9 @@ func TestMain(m *testing.M) {
 	case "hub":
 		serveHubMCP()
 		os.Exit(0)
+	case "decision":
+		serveDecisionMCP()
+		os.Exit(0)
 	case "crash":
 		fmt.Fprintln(os.Stderr, "boom: missing API key")
 		os.Exit(3)

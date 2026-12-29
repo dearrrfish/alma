@@ -3,7 +3,7 @@ package app
 // qwQcFocusSoon is quick-chat-focus-input: each time the Quick Chat window
 // is shown its textarea takes focus with the draft selected.
 func (a *App) qwQcFocusSoon() {
-	a.update(func() { a.qw.focus = true })
+	a.update(a.panelCallback(func(q *qwQc) { a.qw.focus = !q.decision }))
 }
 
 // qwQcTakeFocus reports, once, that the Quick Chat composer should focus.
@@ -22,7 +22,7 @@ func (a *App) qwQcShow() {
 	if a.qw.quick {
 		a = a.qw.parent
 	}
-	if a == nil {
+	if a == nil || a.decisionManual() {
 		return
 	}
 	if q := a.qw.qc; q != nil && q.win != nil && !q.win.IsDestroyed() && q.win.IsVisible() {

@@ -206,6 +206,8 @@ type Config struct {
 	ExecPath     string // resolved executable path, for daemon upgrade detection
 	BuildVersion string // Go binary version stamped via -ldflags -X main.buildVersion
 	Child        nodechild.Config
+	// Decisions serves the parent service or the daemon's ask-only handler.
+	Decisions http.Handler
 }
 
 // Server is the running Go server.
@@ -225,6 +227,7 @@ type Server struct {
 	sysProxy   *sysproxy.Resolver
 	embedSleep func(time.Duration) // G264's pause between batches; nil: real
 
+	Decisions http.Handler // nil while ask_human is off
 	Settings  *settings.Service
 	Archive   *archiver.Service
 	UsageMig  *usage.Migrator
@@ -424,6 +427,8 @@ func New(cfg Config) *Server {
 	ownports.Add(cfg.PublicPort)
 	cfg.Child.Env = append(cfg.Child.Env, "ALMA_GO_BRIDGE_SECRET="+s.Secret)
 	s.Registry = router.New(cfg.Routes)
+	s.Decisions = cfg.Decisions
+	cfg.Child.Env = decisionChildEnv(cfg.Child.Env)
 	cfg.Child.Env = mcpChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
 	cfg.Child.Env = cronChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort)
 	cfg.Child.Env = syncChildEnv(cfg.Child.Env, s.Registry, cfg.PublicPort) // G8
@@ -3227,6 +3232,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return // a web page, not a program of this computer
 	}
 	originguard.Seal(w.Header(), r)
+	if s.serveDecisions(w, r) {
+		return // the ask_human decision service, before any replay
+	}
 	if idempotent.Applies(r) && !internalPrefix.MatchString(r.URL.Path) {
 		idempotent.Default.Serve(w, r, http.HandlerFunc(s.serve))
 		return

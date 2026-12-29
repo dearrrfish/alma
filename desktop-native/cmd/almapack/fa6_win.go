@@ -281,8 +281,13 @@ func (p *packer) fa6SignServer(file string) error {
 	return x4WinSign(file)
 }
 
-// fa6SignPlan is the file fa6SignServer signs, for the dry-run plan.
-func (p *packer) fa6SignPlan() string {
+// fa6SignPlan lists the staged server executables for the dry-run plan.
+func (p *packer) fa6SignPlan() []string {
 	target := p.goos + "-" + p.goarch
-	return filepath.Join(p.wt, "build", ".pack", target, "resources", target, filepath.FromSlash(z1RuntimeRel("windows")))
+	res := filepath.Join(p.wt, "build", ".pack", target, "resources", target)
+	files := []string{filepath.Join(res, filepath.FromSlash(z1RuntimeRel("windows")))}
+	for _, name := range p.gs1Commands() {
+		files = append(files, filepath.Join(res, filepath.FromSlash(gs1Rel("windows", name))))
+	}
+	return files
 }

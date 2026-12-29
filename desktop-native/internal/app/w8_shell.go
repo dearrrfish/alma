@@ -226,11 +226,11 @@ func (a *App) w8QcKeys(c *ui.Context) {
 	}
 	if def := (kbSConfig{mac: "Cmd+Shift+Space", other: "Ctrl+Shift+Space"}); !kbSSameKeys(v, def.def()) {
 		if mods, key, ok := kbSParse(v); ok && c.Shortcut(mods, key) {
-			a.qwQcClose()
+			a.qwQcShortcut()
 		}
 		return
 	}
 	if c.Shortcut(ui.Super|ui.Shift, ui.KeySpace) || c.Shortcut(ui.Ctrl|ui.Shift, ui.KeySpace) {
-		a.qwQcClose()
+		a.qwQcShortcut()
 	}
 }

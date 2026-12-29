@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/yetone/alma/server-go/internal/decision"
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/relaye2e"
@@ -1448,6 +1449,13 @@ func (c *Client) openHTTPRequestLocked(req *jsonx.Object) func() {
 			herr(badPath)
 			return
 		}
+		if p, _, _ := strings.Cut(path, "?"); decision.IsPath(p) {
+			// The decision service is the desktop's alone: a team member
+			// or a phone may not reach it through this tunnel.
+			c.send(frameOf("t", "hres", "id", rawID, "status", float64(http.StatusForbidden), "headers", jsonHeaders()))
+			c.send(frameOf("t", "hend", "id", rawID))
+			return
+		}
 		hreq, err := http.NewRequestWithContext(ctx, method, "http://"+c.cfg.LocalAddr+path, body)
 		if err != nil {
 			herr(failure(fetchFailed, err))
@@ -1515,6 +1523,10 @@ func (c *Client) openStreamedBodyLocked(id string) *streamedBody {
 
 // openSocketLocked bridges a phone socket to a local WebSocket.
 func (c *Client) openSocketLocked(id, path string) {
+	if decision.IsPath(path) {
+		c.sendLocked(frameOf("t", "werr", "id", id, "message", DecisionRefusal))
+		return
+	}
 	if msg := wsURLError(path); msg != "" {
 		c.sendLocked(frameOf("t", "werr", "id", id, "message", msg))
 		return

@@ -241,6 +241,7 @@ func (a *App) settingsGeneral(c *ui.Context, p *theme.Palette) {
 					}}))
 			}
 			quick := T("settings.quickChat.title", "Quick chat")
+			a.decisionSettings(c, p, quick)
 			if mac { // the focused-window probe and capture are macOS-only
 				s.toggleRow(c, p, "settings-general-screen-context", "general.quickChatInjectScreenContext",
 					T("settings.generalUi.injectScreenContext", "Inject live screen context"), quick, false)

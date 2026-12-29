@@ -121,6 +121,7 @@ func sonnerColors(p *theme.Palette) (bg, border, text, desc ui.Color) {
 // height, their content hidden; hovering expands them into a list and
 // holds their timers.
 func (a *App) toaster(c *ui.Context, p *theme.Palette) {
+	a.decisionReminder(c, p)
 	now := c.Now()
 	if a.toastTick.IsZero() {
 		a.toastTick = now

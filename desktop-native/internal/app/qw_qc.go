@@ -31,6 +31,8 @@ type qwState struct {
 	qc     *qwQc
 	share  *qwShare // qw_share.go
 	focus  bool     // focus + select the composer on the next frame (qw_a3.go)
+
+	decisionPending bool // root has already handled this nonempty queue
 }
 
 // qwQc is the Quick Chat window, owned by the main App.
@@ -41,6 +43,7 @@ type qwQc struct {
 	appliedCT bool // quickChatClickThroughDefault applied once
 	suppress  time.Time
 	closes    int // fa5: close requests (tests read it)
+	decisionPanel
 }
 
 func init() {
@@ -57,7 +60,7 @@ func (a *App) qwQcToggle() {
 	if a.qw.quick {
 		a = a.qw.parent
 	}
-	if a == nil {
+	if a == nil || a.decisionManual() {
 		return
 	}
 	q := a.qw.qc
@@ -71,10 +74,11 @@ func (a *App) qwQcToggle() {
 		return
 	}
 	if q.win.IsVisible() {
+		q.showSeq++
 		q.win.Hide()
 		return
 	}
-	a.hbCaptureThen(func() { q.win.Show(); q.win.Focus(); q.app.qwQcFocusSoon() }) // hb_chip.go; qw_a3.go
+	q.showChat()
 }
 
 type qwQcSize struct {
@@ -116,13 +120,20 @@ func qwQcSaveSize(w, h int) {
 }
 
 func (a *App) qwQcCreate() {
+	if q := a.qwQcCreateHidden(); q != nil {
+		q.showChat()
+	}
+}
+
+func (a *App) qwQcCreateHidden() *qwQc {
 	if a.client == nil {
 		a.showToast(i18n.T("common.loading", "Loading…"))
-		return
+		return nil
 	}
 	child := New()
 	child.qw.quick = true
 	child.qw.parent = a
+	child.decisions = a.nwRoot().decisions
 	child.sidebarShown = false
 	q := &qwQc{app: child}
 	a.qw.qc = q
@@ -142,6 +153,7 @@ func (a *App) qwQcCreate() {
 		MinHeight:         240,
 		Frameless:         true,
 		Panel:             true,
+		Hidden:            true, // choose the view and capture chat context before showing
 		AlwaysOnTop:       true,
 		SkipTaskbar:       true,
 		DisableMinimize:   true,
@@ -160,7 +172,10 @@ func (a *App) qwQcCreate() {
 	win := mygo.NewWindow(opts)
 	q.win = win
 	child.Attach(win)
-	win.OnClose(func(*mygo.CloseEvent) {
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if q.decisionClosing(e) {
+			return
+		}
 		qwQcSaveSize(win.Size())
 	})
 	win.OnClosed(func() {
@@ -173,7 +188,7 @@ func (a *App) qwQcCreate() {
 	child.Connect(a.client.Base)
 	// gb1_analytics.go: quick_chat_opened + $pageview
 	a.gb1QcOpened(child)
-	a.hbCaptureThen(func() { win.Show(); win.Focus() }) // hb_chip.go
+	return q
 }
 
 // setClick is quick-chat-set-clickthrough: the panel stays visible but
@@ -202,11 +217,7 @@ func (a *App) qwQcSelf() *qwQc {
 // qwQcBlur hides the panel on blur when settings.general.quickChatHideOnBlur
 // is on, unless a composer popover is open or an action just ran.
 func (a *App) qwQcBlur() {
-	a.update(func() {
-		q := a.qwQcSelf()
-		if q == nil || q.win == nil || q.win.IsDestroyed() {
-			return
-		}
+	a.decisionBlur(func(q *qwQc) {
 		if on, _ := a.settingAt("general.quickChatHideOnBlur").(bool); !on {
 			return
 		}
@@ -220,6 +231,9 @@ func (a *App) qwQcBlur() {
 // qwQcClose is window.quickChatWindow.close(): the window is destroyed,
 // so the next open starts a new chat.
 func (a *App) qwQcClose() {
+	if a.dismissDecision() {
+		return
+	}
 	if q := a.qwQcSelf(); q != nil {
 		q.closes++ // fa5
 	}
@@ -285,7 +299,6 @@ func (a *App) qwQcKeys(c *ui.Context) {
 	if a.palKey(c, "newChatThread") { // app:newChatThread → handleNewChat
 		a.qwQcNewChat()
 	}
-	a.w8QcKeys(c) // w8_shell.go: Cmd/Ctrl+Shift+Space closes
 	if c.Shortcut(0, ui.KeyEscape) {
 		switch {
 		case a.cmp.modelOpen:
@@ -307,10 +320,13 @@ func qwQcRootRadius() float32 {
 
 // qwQcView is the Quick Chat window's root.
 func (a *App) qwQcView(c *ui.Context) {
+	q := a.qwQcSelf()
+	if a.decisionPanelView(c, q) {
+		return
+	}
 	p := canvasPalette(a.palette(c)) // the conversation pane's white, as in the main window
 	a.uiSApply(c)
 	a.qwQcKeys(c)
-	q := a.qwQcSelf()
 	click := q != nil && q.click
 	radius := qwQcRootRadius()
 	a.qwQcEnsureDefaults() // qw_qc_compact.go

@@ -104,7 +104,7 @@ func (p *packer) x4BuildMacHelper(h x4MacHelper) (string, error) {
 
 // x4Config adds to the generated mygo.json on macOS what origin's
 // electron-builder.yml has beyond what stage() writes: the local network
-// usage description, and entitlementsInherit: every executable, library
+// usage description, and entitlementsInherit: by default each executable, library
 // and code bundle among the resources is signed with the app's
 // entitlements, as electron-builder signs them.
 func (p *packer) x4Config(cfg map[string]any) error {
@@ -138,6 +138,10 @@ func (p *packer) x4Config(cfg map[string]any) error {
 		helpers = map[string]string{}
 	}
 	for _, name := range code {
+		// MyGo still signs the stdio adapter. It needs no app entitlements.
+		if name == gs1Rel("darwin", gs1Adapter) {
+			continue
+		}
 		if _, ok := helpers[name]; !ok {
 			helpers[name] = ent
 		}

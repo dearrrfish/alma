@@ -158,12 +158,17 @@ type server struct {
 	initialized bool
 	lastError   *string
 	listSecs    float64 // each list's timeout (listSecs(config))
+	// decision is set at construction for the local decision Adapter
+	// (isDecisionAdapter): its ask_human is the one call given _meta.thread_id
+	// and the caller's abort. Never written after startServer.
+	decision bool
 }
 
 // ServerState is one server as the routes and Node see it.
 type ServerState struct {
 	Name                         string
 	Initialized                  bool
+	Decision                     bool
 	LastError                    *string
 	SupportsResourceSubscription bool
 	Tools                        []*jsonx.Object
@@ -200,6 +205,7 @@ func (m *Manager) snapshot() *Snapshot {
 	for _, sv := range m.servers {
 		s.Servers = append(s.Servers, ServerState{
 			Name: sv.name, Initialized: sv.initialized, LastError: sv.lastError,
+			Decision:                     sv.decision,
 			SupportsResourceSubscription: sv.supportsSub,
 			Tools:                        append([]*jsonx.Object(nil), sv.tools...),
 			Resources:                    append([]*jsonx.Object(nil), sv.resources...),
@@ -216,6 +222,9 @@ func (s *Snapshot) JSON() *jsonx.Object {
 		o := jsonx.NewObject()
 		o.Set("name", sv.Name)
 		o.Set("initialized", sv.Initialized)
+		if sv.Decision {
+			o.Set("decisionAdapter", true)
+		}
 		if sv.LastError != nil {
 			o.Set("lastError", *sv.LastError)
 		}
@@ -550,7 +559,7 @@ func (m *Manager) startServer(name string, c any) {
 		fail(err)
 		return
 	}
-	sv := &server{name: name, conn: conn, listSecs: listTimeout, subscribed: map[string]bool{}, withOutput: map[string]bool{}}
+	sv := &server{name: name, conn: conn, listSecs: listTimeout, subscribed: map[string]bool{}, withOutput: map[string]bool{}, decision: isDecisionAdapter(name, cfg)}
 	m.set(sv)
 	m.publish()
 
@@ -874,6 +883,9 @@ func (m *Manager) CallTool(ctx context.Context, serverName, toolName string, arg
 	p.Set("name", toolName)
 	if hasArgs {
 		p.Set("arguments", args)
+	}
+	if sv.decision && toolName == decisionToolName {
+		setDecisionThread(p, ThreadIDFrom(ctx))
 	}
 	res, err := sv.conn.request(ctx, "tools/call", p, toolCallTimeout)
 	if err != nil {

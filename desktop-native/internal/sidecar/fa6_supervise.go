@@ -42,23 +42,43 @@ func (s *Server) fa6Spawn(l *Launch, opts Options) (<-chan struct{}, error) {
 		return nil, errors.New("alma-server: stopped")
 	}
 	cmd := command(l, s.Port, opts)
+	// The private decision channel (decision_pipe.go): the bundled Go server
+	// gets the answer permission this process holds, over a pipe it inherits.
+	// Anything else, and any platform without it, starts without one.
+	lease, err := decisionChannel(cmd, l, opts)
+	if err != nil {
+		log.Printf("decision: private channel unavailable: %v", err)
+	}
 	logPath, logFrom := fa6OutputFile(cmd)
 	done := make(chan struct{})
 	if err := fa6StartTied(cmd, done); err != nil {
 		close(done)
+		lease.Close() // the child never ran: no answers
 		return nil, errors.New("start alma-server (" + l.Source + "): " + err.Error())
+	}
+	lease.started()
+	if err := lease.send(); err != nil {
+		log.Printf("decision: alma-server did not take the private channel: %v", err)
+		lease.Close()
+		lease = nil
 	}
 	s.cmd = cmd
 	s.fa6 = fa6Proc{done: done}
 	s.fa6.logPath, s.fa6.logFrom = logPath, logFrom
 	s.fa6.job = fa6Contain(cmd.Process.Pid)
+	s.revokeDecisionLocked() // a replaced server keeps no lease
+	s.decision.pipe = lease
 	fa6WritePid(s.Port, cmd.Process.Pid, l.Name, os.Getpid())
 	p := &s.fa6
 	go func() {
 		err := cmd.Wait()
 		s.mu.Lock()
 		p.err = err
+		if s.decision.pipe == lease {
+			s.decision.pipe = nil
+		}
 		s.mu.Unlock()
+		lease.Close() // the server is gone: the lease ends with it
 		close(done)
 	}()
 	return done, nil
@@ -110,6 +130,7 @@ func (s *Server) fa6Stop() {
 	}
 	fa6CloseJob(job)
 	fa6RemovePid(s.Port)
+	s.revokeDecisionLocked() // a stopped server takes no answers
 }
 
 // fa6Restarts is how long fa6Supervise waits before each attempt in a row.

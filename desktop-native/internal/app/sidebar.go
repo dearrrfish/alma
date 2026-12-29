@@ -503,6 +503,7 @@ func (a *App) threadRow(c *ui.Context, p *theme.Palette, t *api.Thread, collapse
 		} else {
 			titleLine()
 		}
+		a.decisionBadge(c, p, id)
 		switch {
 		case jump > 0:
 			ux3Badge(c, p, jump)

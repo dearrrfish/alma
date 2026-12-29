@@ -80,6 +80,10 @@ type threadState struct {
 // App is the whole UI state.
 type App struct {
 	win        *mygo.Window
+
+	decisions       *decisionController // root-owned, shared with Quick Chat on the UI thread
+	decisionEditing bool                // latest MyGo input focus for this window
+
 	post       func(func()) // tests: where update sends work when there is no window
 	postQuiet  func(func()) // tests: where updateIf sends it, not redrawing
 	qh         quitHold     // ux14_quithold.go

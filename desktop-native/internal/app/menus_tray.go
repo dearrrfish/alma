@@ -135,6 +135,7 @@ func (a *App) menusTrayMenu() {
 	if s.recStore {
 		key += "+store"
 	}
+	key += a.decisionTrayKey() // decision_tray.go: pending decisions in the key
 	// The language is part of the key: a switch in Settings rebuilds the
 	// menu in the new language.
 	key += "+" + i18n.Catalog()
@@ -151,7 +152,7 @@ func (a *App) menusTrayMenu() {
 		toggle = i18n.T("tray.stopRecording", "Stop recording")
 		tip = "Alma • " + recording
 	}
-	s.tray.SetToolTip(tip)
+	s.tray.SetToolTip(a.decisionTrayTip(tip)) // decision_tray.go
 	s.tray.SetMenu(mygo.NewMenu(a.menusTrayItems(rec, toggle)))
 }
 
@@ -161,7 +162,7 @@ func (a *App) menusTrayItems(rec, toggle string) []*mygo.MenuItem {
 	click := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) { a.update(fn) }
 	}
-	return []*mygo.MenuItem{
+	items := []*mygo.MenuItem{
 		{Label: i18n.T("tray.showApp", "Show Alma"), Click: click(a.menusShowWindow)},
 		{Label: i18n.T("tray.quickChat", "Quick Chat"), Click: click(a.qwQcShow)}, // qw_a3.go
 		mygo.Separator(),
@@ -179,6 +180,7 @@ func (a *App) menusTrayItems(rec, toggle string) []*mygo.MenuItem {
 			mygo.App.Quit()
 		}},
 	}
+	return a.decisionTrayItems(items) // decision_tray.go
 }
 
 // menusTrayTicker is the 10s label refresh: the recorder's state from

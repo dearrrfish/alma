@@ -204,11 +204,24 @@ func (t *turn) callMCPTool(ctx context.Context, host MCPHost, server, tool strin
 			callArgs = parsed
 		}
 	}
-	res, err := host.CallTool(mcpclient.WithSession(ctx, turnSession(t.p)), server, tool, callArgs, hasArgs)
+	// The thread the call belongs to rides on the context: mcpclient passes it
+	// on as params._meta.thread_id to the local decision Adapter's ask_human
+	// only (mcpclient.WithThreadID), never to another MCP server.
+	res, err := host.CallTool(mcpclient.WithThreadID(mcpclient.WithSession(ctx, turnSession(t.p)), turnThreadID(t.p)), server, tool, callArgs, hasArgs)
 	if err != nil {
 		return jsjson.Obj("__mcp_error", true, "message", err.Error()), err
 	}
 	return fromJSONX(res), nil
+}
+
+// turnThreadID is the Alma thread the turn runs for: what the decision
+// Adapter shows and links to. Not turnSession: the x-session-id header a
+// turn carries may name a synthesized subagent session, not a thread.
+func turnThreadID(p *nodebridge.TurnPrepareResponse) string {
+	if p == nil {
+		return ""
+	}
+	return p.ThreadID
 }
 
 // turnSession is the x-session-id the turn's model calls carry
