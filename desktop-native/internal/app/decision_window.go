@@ -2,14 +2,16 @@
 
 package app
 
-import "github.com/egoist/mygo"
-
 // decisionQueueChanged runs on the UI thread. Only the first snapshot of a
 // nonempty queue may raise the panel. Blur, Esc, reconnect and later arrivals
 // leave that opportunity spent until the queue drains.
 func (a *App) decisionQueueChanged() {
 	if a.qw.quick || a.nwExtra() || a.rc.parent != nil {
 		return
+	}
+	// A request answered elsewhere leaves the mixed queue with its selection.
+	if a.decisions != nil {
+		a.decisions.settle()
 	}
 	if a.decisions != nil && a.win != nil {
 		defer a.decisionNotifyChanged()
@@ -25,8 +27,9 @@ func (a *App) decisionQueueChanged() {
 	if q != nil {
 		q.app.decisions = a.decisions
 	}
-	pending := a.decisions != nil && len(a.decisions.items) > 0
+	pending := a.decisions != nil && a.decisions.pendingTotal() > 0
 	first := pending && !a.qw.decisionPending
+	raise := first && a.decisions.canPresent() && a.decisionRaiseNow()
 	a.qw.decisionPending = pending
 	if q != nil && q.decision {
 		if !pending {
@@ -36,14 +39,8 @@ func (a *App) decisionQueueChanged() {
 		}
 		return
 	}
-	if !first || !a.decisions.online || a.win == nil || a.win.IsDestroyed() || a.menus.sys.quitting {
+	if !raise {
 		return
-	}
-	if !a.decisionAuto(mygo.FocusedWindow()) {
-		return
-	}
-	if q != nil && q.win != nil && q.win.IsVisible() {
-		return // even an unfocused ambient chat may have a draft
 	}
 	a.decisionShow()
 }
@@ -52,7 +49,7 @@ func (a *App) decisionQueueChanged() {
 // dismissed earlier. Normal chat keeps its existing per-window owner.
 func (a *App) decisionManual() bool {
 	r := a.nwRoot()
-	if r.decisions == nil || len(r.decisions.items) == 0 {
+	if r.decisions == nil || !r.decisions.hasPending() {
 		return false
 	}
 	r.qw.decisionPending = true

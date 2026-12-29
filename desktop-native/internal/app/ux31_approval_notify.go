@@ -28,6 +28,11 @@ func (a *App) ux31ApprovalShown(s *msgPendState, r api.ApprovalRequest) {
 	if r.RequestID == "" || r.ThreadID == "" || ux31Cards[r.RequestID] != "" {
 		return
 	}
+	// The Quick Chat panel presents this one itself (decision_approvals.go):
+	// one request, one surface.
+	if a.decisionApprovalTaken(r) {
+		return
+	}
 	for _, have := range s.approvals {
 		if have.RequestID == r.RequestID {
 			return

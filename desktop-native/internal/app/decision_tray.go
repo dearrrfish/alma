@@ -11,7 +11,7 @@ import (
 )
 
 func (a *App) decisionTrayLabel() string {
-	if a.decisions == nil || len(a.decisions.items) == 0 {
+	if a.decisions == nil || !a.decisions.hasPending() {
 		return ""
 	}
 	return a.decisions.trayLabel(a.decisionPrefs().showBadge)
@@ -24,6 +24,8 @@ func (c *decisionController) trayLabel(showBadge bool) string {
 			count++
 		}
 	}
+	// Tool approvals wait with no timeout, so they all count.
+	count += len(c.approvalList())
 	if count == 0 {
 		return ""
 	}

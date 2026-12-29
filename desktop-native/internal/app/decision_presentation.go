@@ -42,12 +42,18 @@ func (a *App) decisionAutoWith(w *mygo.Window, prefs decisionPreferences) bool {
 }
 
 // Reject stale actions without falling through to a different queue item.
+// A tool approval needs no decision service and never expires.
 func (dc *decisionController) presentationTarget(id string, now time.Time) bool {
-	if dc == nil || !dc.online || dc.connection != nil && !dc.connection.live() {
+	if dc == nil || dc.connection != nil && !dc.connection.live() {
 		return false
 	}
 	for _, item := range dc.items {
-		if (id == "" || id == item.RequestID) && now.Before(item.ExpiresAt) {
+		if dc.online && (id == "" || id == item.RequestID) && now.Before(item.ExpiresAt) {
+			return true
+		}
+	}
+	for _, r := range dc.approvalList() {
+		if id == "" || id == r.RequestID {
 			return true
 		}
 	}

@@ -28,6 +28,10 @@ func (a *App) StartDecisions(holder *atomic.Pointer[sidecar.Server]) {
 		if ctx.Err() != nil {
 			return
 		}
+		// The panel presents the root's pending tool approvals next to the
+		// service's decisions, so their watcher cannot wait for a sidebar
+		// (decision_approvals.go). Starting it is idempotent.
+		a.msgPending()
 		server := holder.Load()
 		var base string
 		var access sidecar.DecisionAccess

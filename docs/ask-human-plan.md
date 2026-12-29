@@ -1,8 +1,21 @@
 # ask_human 实施计划与验证记录
 
-[设计与接口契约](ask-human-design.md) · 基线 `0b332a312` · 更新于 2026-12-28
+[设计与接口契约](ask-human-design.md) · 基线 `0b332a312` · 更新于 2026-12-29
 
-**当前进度**　P4 已接入桌面。P5 双进程隔离回归通过。2026-12-27 的全量回归已完成与基线的失败集合对照，未见本次新增功能回归；剩余失败主要来自基线、环境限制和运行时长。M10 在 Linux X11 候选包上分轮通过，M1–M9 仍需逐项真机核对。P6/P7 已在 minos 系统代 596 验证正式 0.4.3091 daemon 附着、MCP 入队撤销及 Hyprland 动作。物理按键、退出自动清理与完整回滚待测。macOS daemon 和 Windows 作答保持禁用，Windows 工作暂缓。本轮 `verify.sh full --candidate` 退出 0，22 项通过，另有 1 项上游预检待人工复核。参见[操作指南](ask-human.md)与[脚本说明](../scripts/ask-human/README.md)。
+**当前进度**　minos 第 597 代已安装 `0.4.3188`（`c15ad277d`），已确认物理快捷键和 MCP 提问回传。P8 在独立候选桌面完成三轮真人审批，未部署到日常安装。
+
+**此前记录（2026-12-28）**　P4 已接入桌面。P5 双进程隔离回归通过。2026-12-27 的全量回归已完成与基线的失败集合对照，未见本次新增功能回归；剩余失败主要来自基线、环境限制和运行时长。M10 在 Linux X11 候选包上分轮通过，M1–M9 仍需逐项真机核对。P6/P7 已在 minos 系统代 596 验证正式 0.4.3091 daemon 附着、MCP 入队撤销及 Hyprland 动作。物理按键、退出自动清理与完整回滚待测。macOS daemon 和 Windows 作答保持禁用，Windows 工作暂缓。本轮 `verify.sh full --candidate` 退出 0，22 项通过，另有 1 项上游预检待人工复核。参见[操作指南](ask-human.md)与[脚本说明](../scripts/ask-human/README.md)。
+
+## P8 · Quick Chat 原生 Bash 审批（2026-12-29）
+
+- [x] 本机 Bash 审批与 MCP 提问共享桌面面板，原生卡片按请求 ID 回传。保留自动批准和受信任项目策略。
+- [x] 覆盖导航、Esc、单次授权、来源过滤和通知去重。桌面单测在 `desktop-native` 执行 `CGO_ENABLED=0 go test -count=1 -run '^(TestDecision|TestUx31|TestMenusTray|TestQwQc|TestQuickChat)' ./internal/app`。
+- [x] 真人在候选版 Hyprland 浮窗复核。让 Alma 退到后台，在隔离且需要审批的会话里连续三次调用 `kill -l INT && date +%s%N`。依次点 Deny、Allow、Deny。核对仅第二次有标准输出、三条记录都附有审批结果、队列清空。
+- [ ] 从主窗口或其他已授权客户端处理请求，确认浮窗同步移除。
+
+2026-12-29 11:48 PST，Linux x86_64，基于 `c15ad277d` 的未提交桌面改动。隔离网络和数据，保留安装包原始启动守卫，使用本地模拟模型触发原生 Bash。Sway 默认后台策略下，原版第一条待批未打开浮层，候选版模拟点击三轮通过。Hyprland 独立实例设 `decisions.popupPolicy=always`，Wayland 事件确认真人点击三个浮层，原生服务依次回传 `deny → allow_once → deny`。工具输出和持久化状态确认仅第二次执行，最终待批列表为空。临时验收程序运行后已清理。
+
+桌面定向测试通过，Linux 跳过一项 macOS 圆角测试。`go vet ./internal/app` 和 `GOOS=js GOARCH=wasm go build -o /dev/null .` 通过。全包 WebAssembly 构建受 `cmd/streambench/cpu_unix.go` 的 `Getrusage` 限制。
 
 ## 维护约定
 

@@ -100,6 +100,7 @@ func (a *App) msgPending() *msgPendState {
 						s.approvals = list
 						s.forgetStale()
 						a.ux31Settle(s)
+						a.decisionApprovalsChanged() // decision_approvals.go
 					}
 				})
 			}
@@ -121,6 +122,7 @@ func (a *App) msgPending() *msgPendState {
 					s.approvals = msgHandoffApply(s.approvals, f, func(r api.ApprovalRequest) string { return r.RequestID })
 					s.forgetStale()
 					a.ux31Settle(s)
+					a.decisionApprovalsChanged() // decision_approvals.go
 				}
 			})
 		})
@@ -356,6 +358,7 @@ func (a *App) msgRespondApproval(r *api.ApprovalRequest, resp api.ApprovalRespon
 		delete(s.firstSeen, rid)
 		s.approvals = msgDropReq(s.approvals, rid, func(r api.ApprovalRequest) string { return r.RequestID })
 		a.ux31Settle(s)
+		a.decisionApprovalsChanged() // decision_approvals.go: the panel's queue follows
 	}
 
 	// Hitstop (45ms tactile beat) before collapsing the card into its
@@ -400,6 +403,7 @@ func (a *App) msgRespondApproval(r *api.ApprovalRequest, resp api.ApprovalRespon
 					s.approvals = append(s.approvals, reqCopy)
 				}
 				a.ux31Settle(s)
+				a.decisionApprovalsChanged() // decision_approvals.go: the card is back
 				a.pushToast(toastError, i18n.T("chat.toolPermission.respondFailed", "Couldn't send your decision"), err.Error())
 				return
 			}
@@ -549,6 +553,12 @@ func msgRiskPill(c *ui.Context, p *theme.Palette, level, label string) {
 // and since when, the command itself, and the answers. One white card on a
 // hairline, the answers under a rule; no gradient and no shadow.
 func (a *App) msgApprovalCard(c *ui.Context, p *theme.Palette, r *api.ApprovalRequest) {
+	a.msgApprovalCardWithPolicy(c, p, r, true)
+}
+
+// The floating panel can answer a request, but project and global policy
+// changes belong in the main chat where their scope is visible.
+func (a *App) msgApprovalCardWithPolicy(c *ui.Context, p *theme.Palette, r *api.ApprovalRequest, showPolicy bool) {
 	s := a.msgPending()
 	rid := r.RequestID
 	danger := r.Type == "danger"
@@ -629,7 +639,9 @@ func (a *App) msgApprovalCard(c *ui.Context, p *theme.Palette, r *api.ApprovalRe
 			ui.Column(c).Height(1).Background(lineSoft(p))
 			a.msgApprovalFooter(c, p, r, busy)
 		})
-		a.msgApproveAllLink(c, p, r, busy)
+		if showPolicy {
+			a.msgApproveAllLink(c, p, r, busy)
+		}
 	})
 }
 

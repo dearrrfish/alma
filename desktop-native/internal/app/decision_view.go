@@ -22,14 +22,19 @@ func (a *App) decisionView(c *ui.Context) {
 		a.decisionHide()
 		return
 	}
-	if dc == nil || dc.active() == nil {
+	var item *api.DecisionItem
+	var approval *api.ApprovalRequest
+	if dc != nil {
+		item, approval = dc.active(), dc.activeApproval()
+	}
+	if item == nil && approval == nil {
 		*s = decisionViewState{}
 		root.Justify(ui.Center).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("decision.empty", "No pending decisions")).TextColor(p.MutedForeground)
 		})
 		return
 	}
-	if len(dc.items) < 2 {
+	if dc.pendingTotal() < 2 {
 		dc.overview = false
 	}
 	s.bind(dc.draft())
@@ -40,15 +45,15 @@ func (a *App) decisionView(c *ui.Context) {
 		s.pending, s.fromEditor = ui.InputEvent{}, false
 		s.focus = true
 	} else {
-		s.applyKeys(dc, dc.active(), a.decisionHide)
+		s.applyKeys(dc, item, a.decisionHide)
 	}
-	item := dc.active()
-	if item == nil {
+	item, approval = dc.active(), dc.activeApproval()
+	if item == nil && approval == nil {
 		return
 	}
 	d := dc.draft()
 	s.bind(d)
-	if s.source && !wasShowingSource && dc.root.decisionOpenSource(item.RequestID) {
+	if s.source && !wasShowingSource && item != nil && dc.root.decisionOpenSource(item.RequestID) {
 		s.source = false
 		return
 	}
@@ -59,10 +64,16 @@ func (a *App) decisionView(c *ui.Context) {
 		s.focus = true
 	}
 	// Key the complete subtree, including the input's IME and undo history,
-	// by draft identity. A new service instance can reuse a request ID.
+	// by draft identity. A new service instance can reuse a request ID; a
+	// tool approval has no draft and keys on its own request ID.
+	var key any = dc.current
+	if d != nil {
+		key = d
+	}
+	shown := dc.current
 	root.Children(func() {
-		ui.Column(c.Key(d)).Fill().Children(func() {
-			decisionHeader(c, p, dc, item, s, a.decisionHide)
+		ui.Column(c.Key(key)).Fill().Children(func() {
+			decisionHeader(c, p, dc, item, approval, s, a.decisionHide)
 			// Constrain both scroll panes to the space below the fixed header.
 			// Omit the covered editor entirely, including its Tab stops.
 			ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Clip().Children(func() {
@@ -70,13 +81,17 @@ func (a *App) decisionView(c *ui.Context) {
 					decisionOverview(c, p, dc, s, compact)
 				}
 				if !compact {
-					decisionCard(c, p, dc, item, s, height)
+					if approval != nil {
+						dc.root.decisionApprovalView(c, p, approval, s)
+					} else {
+						decisionCard(c, p, dc, item, s, height)
+					}
 				}
 			})
 		})
 	})
 	s.pasted = false
-	if dc.current != item.RequestID || width < 680 && dc.overview != compact {
+	if dc.current != shown || width < 680 && dc.overview != compact {
 		c.AnimationFrame()
 	}
 }
@@ -85,11 +100,11 @@ func decisionExpired(item *api.DecisionItem) bool {
 	return !item.ExpiresAt.IsZero() && !time.Now().Before(item.ExpiresAt)
 }
 
-func decisionCountdown(c *ui.Context, p *theme.Palette, item *api.DecisionItem) {
-	if item.ExpiresAt.IsZero() {
+func decisionCountdown(c *ui.Context, p *theme.Palette, expires time.Time) {
+	if expires.IsZero() {
 		return
 	}
-	left := max(item.ExpiresAt.Sub(time.Now().UTC()), 0)
+	left := max(expires.Sub(time.Now().UTC()), 0)
 	seconds := int((left + time.Second - 1) / time.Second)
 	color := p.MutedForeground
 	if left < time.Minute {
@@ -106,12 +121,15 @@ func decisionButton(c *ui.Context, p *theme.Palette, s *decisionViewState, label
 	return b.Clicked() && !disabled && !s.composing
 }
 
-func decisionHeader(c *ui.Context, p *theme.Palette, dc *decisionController, item *api.DecisionItem, s *decisionViewState, hide func()) {
+// decisionHeader is the panel's fixed top row: the position in the mixed
+// queue, where the selected request comes from, and Hide. A tool approval has
+// no timeout, so it carries no countdown.
+func decisionHeader(c *ui.Context, p *theme.Palette, dc *decisionController, item *api.DecisionItem, r *api.ApprovalRequest, s *decisionViewState, hide func()) {
 	ui.Row(c).AlignItems(ui.Center).Gap(5).Padding(8, 10).Shrink(0).Children(func() {
-		if n := len(dc.items); n > 1 {
+		if n := dc.pendingTotal(); n > 1 {
 			pos := 0
-			for i := range dc.items {
-				if dc.items[i].RequestID == item.RequestID {
+			for i, pending := range dc.pendingIDs() {
+				if pending == dc.current {
 					pos = i + 1
 					break
 				}
@@ -128,12 +146,19 @@ func decisionHeader(c *ui.Context, p *theme.Palette, dc *decisionController, ite
 				dc.move(1)
 			}
 		}
-		source := strings.Trim(strings.Join([]string{item.SourceAgent, item.SessionID}, " · "), " ·")
+		var source string
+		if r != nil {
+			source = dc.root.decisionApprovalSource(r)
+		} else {
+			source = strings.Trim(strings.Join([]string{item.SourceAgent, item.SessionID}, " · "), " ·")
+		}
 		if source == "" {
 			source = i18n.T("decision.unknown", "Unknown source")
 		}
 		ui.Text(c, source).FontSize(textSm).TextColor(p.MutedForeground).Grow(1).MinWidth(0).MaxLines(1).Tooltip(source).DragWindow()
-		decisionCountdown(c, p, item)
+		if item != nil {
+			decisionCountdown(c, p, item.ExpiresAt)
+		}
 		if decisionButton(c.Key("hide"), p, s, i18n.T("decision.hide", "Hide"), false, false) {
 			hide()
 		}
@@ -148,13 +173,21 @@ func decisionOverview(c *ui.Context, p *theme.Palette, dc *decisionController, s
 		list.Width(214).Shrink(0)
 	}
 	list.Children(func() {
-		for i := range dc.items {
-			it := &dc.items[i]
-			row := ui.ButtonBase(c.Key(it.RequestID)).Label(it.Title).Padding(8).Radius(radiusSm).HandleInput(s.keys(decisionAction))
-			if it.RequestID == dc.current || row.Hovered() {
+		for _, id := range dc.pendingIDs() {
+			title, source := "", ""
+			var expires time.Time
+			if it := dc.itemFor(id); it != nil {
+				title, source, expires = it.Title, it.SourceAgent, it.ExpiresAt
+			} else if r := dc.approvalFor(id); r != nil {
+				title, source = msgApprovalOverviewLabel(r), dc.root.decisionApprovalSource(r)
+			} else {
+				continue
+			}
+			row := ui.ButtonBase(c.Key(id)).Label(title).Padding(8).Radius(radiusSm).HandleInput(s.keys(decisionAction))
+			if id == dc.current || row.Hovered() {
 				row.Background(p.Card)
 			}
-			if row.Focused() || it.RequestID == dc.current && s.focus {
+			if row.Focused() || id == dc.current && s.focus {
 				row.Border(1, p.Ring)
 				if compact && s.focus {
 					row.Focus()
@@ -163,15 +196,15 @@ func decisionOverview(c *ui.Context, p *theme.Palette, dc *decisionController, s
 			}
 			row.Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-					ui.Text(c, it.Title).FontSize(textSm).FontWeight(600).MaxLines(1).TextColor(p.Foreground)
+					ui.Text(c, title).FontSize(textSm).FontWeight(600).MaxLines(1).TextColor(p.Foreground)
 					ui.Row(c).Gap(5).Children(func() {
-						ui.Text(c, it.SourceAgent).Grow(1).MinWidth(0).MaxLines(1).TextColor(p.MutedForeground).FontSize(textSm)
-						decisionCountdown(c, p, it)
+						ui.Text(c, source).Grow(1).MinWidth(0).MaxLines(1).TextColor(p.MutedForeground).FontSize(textSm)
+						decisionCountdown(c, p, expires)
 					})
 				})
 			})
 			if row.Clicked() && !s.composing {
-				dc.selectID(it.RequestID)
+				dc.selectID(id)
 				dc.overview = !compact
 				s.focus = true
 				c.AnimationFrame()

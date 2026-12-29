@@ -23,7 +23,11 @@ type decisionViewState struct {
 
 func (s *decisionViewState) bind(d *decisionDraft) {
 	if s.owner != d {
-		*s = decisionViewState{owner: d, input: d.text, focus: true, reveal: true}
+		text := ""
+		if d != nil {
+			text = d.text
+		}
+		*s = decisionViewState{owner: d, input: text, focus: true, reveal: true}
 	}
 }
 
@@ -107,6 +111,9 @@ func decisionSingleLine(text string) string {
 	}, text)
 }
 
+// applyKeys answers the panel's own keys. A selected tool approval has no
+// item and no draft: it can be hidden and left for another request, but no
+// key answers it — only the card's own buttons do.
 func (s *decisionViewState) applyKeys(dc *decisionController, item *api.DecisionItem, hide func()) {
 	ev, fromEditor := s.pending, s.fromEditor
 	s.pending, s.fromEditor = ui.InputEvent{}, false
@@ -115,14 +122,14 @@ func (s *decisionViewState) applyKeys(dc *decisionController, item *api.Decision
 	}
 	// Even a locked request can be hidden or left for another one.
 	d := s.owner
-	if (d.submitting || decisionExpired(item)) && ev.Mods == 0 && ev.Key != ui.KeyEscape {
+	if item != nil && d != nil && (d.submitting || decisionExpired(item)) && ev.Mods == 0 && ev.Key != ui.KeyEscape {
 		return
 	}
 	switch ev.Key {
 	case ui.KeyEscape:
 		hide()
 	case ui.KeyLeft, ui.KeyRight:
-		if len(dc.items) > 1 {
+		if dc.pendingTotal() > 1 {
 			delta := 1
 			if ev.Key == ui.KeyLeft {
 				delta = -1
@@ -130,11 +137,14 @@ func (s *decisionViewState) applyKeys(dc *decisionController, item *api.Decision
 			dc.move(delta)
 		}
 	case ui.KeyL:
-		dc.overview = len(dc.items) > 1 && !dc.overview
+		dc.overview = dc.pendingTotal() > 1 && !dc.overview
 		s.focus = true
 	case ui.KeyO:
 		s.source = !s.source
 	case ui.KeyUp, ui.KeyDown:
+		if item == nil || d == nil {
+			return
+		}
 		if n := len(item.Options); n > 0 {
 			if ev.Key == ui.KeyUp {
 				d.cursor = (d.cursor + n - 1) % n
@@ -144,8 +154,13 @@ func (s *decisionViewState) applyKeys(dc *decisionController, item *api.Decision
 			s.reveal = true
 		}
 	case ui.KeySpace:
-		decisionChoose(item, d, d.cursor)
+		if item != nil && d != nil {
+			decisionChoose(item, d, d.cursor)
+		}
 	case ui.KeyEnter:
+		if item == nil || d == nil {
+			return
+		}
 		if fromEditor && !s.pasted && item.AllowFreeText {
 			d.text = decisionSingleLine(ev.Text)
 		}
@@ -153,7 +168,7 @@ func (s *decisionViewState) applyKeys(dc *decisionController, item *api.Decision
 			dc.submit(false)
 		}
 	default:
-		if ev.Key >= ui.Key1 && ev.Key <= ui.Key9 {
+		if item != nil && d != nil && ev.Key >= ui.Key1 && ev.Key <= ui.Key9 {
 			decisionChoose(item, d, int(ev.Key-ui.Key1))
 			s.reveal = true
 		}

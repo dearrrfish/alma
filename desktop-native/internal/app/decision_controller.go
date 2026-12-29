@@ -50,8 +50,9 @@ func (c *decisionController) active() *api.DecisionItem {
 	return nil
 }
 
+// A tool approval has no draft of its own: nil while one is selected.
 func (c *decisionController) draft() *decisionDraft {
-	if c.current == "" {
+	if c.current == "" || c.active() == nil {
 		return nil
 	}
 	if c.drafts == nil {
@@ -65,8 +66,8 @@ func (c *decisionController) draft() *decisionDraft {
 }
 
 func (c *decisionController) selectID(id string) {
-	for _, item := range c.items {
-		if item.RequestID == id {
+	for _, pending := range c.pendingIDs() {
+		if pending == id {
 			c.current, c.overview = id, false
 			c.root.decisionQueueChanged()
 			return
@@ -75,10 +76,11 @@ func (c *decisionController) selectID(id string) {
 }
 
 func (c *decisionController) move(delta int) {
-	n := len(c.items)
-	for i := range c.items {
-		if c.items[i].RequestID == c.current {
-			c.selectID(c.items[(i+delta%n+n)%n].RequestID)
+	ids := c.pendingIDs()
+	n := len(ids)
+	for i, id := range ids {
+		if id == c.current {
+			c.selectID(ids[(i+delta%n+n)%n])
 			return
 		}
 	}
@@ -101,15 +103,7 @@ func (c *decisionController) apply(s api.DecisionSnapshot) {
 	}
 	c.items, c.drafts = s.Pending, drafts
 	c.revision, c.online = s.Revision, true
-	if c.active() == nil {
-		c.current = ""
-		if len(c.items) > 0 {
-			c.current = c.items[0].RequestID
-		}
-	}
-	if len(c.items) < 2 {
-		c.overview = false
-	}
+	c.settle()
 	c.root.decisionQueueChanged()
 }
 
