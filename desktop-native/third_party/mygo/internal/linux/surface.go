@@ -191,7 +191,8 @@ type surface struct {
 	input     platform.TextInputState
 	// lastKey is a copy of the last key press, which a context menu the
 	// key opens shows for.
-	lastKey ptr
+	lastKey  ptr
+	heldKeys map[uint16]bool
 	// pressing is the key press being handled, which the Tab moving the
 	// focus to a web view passes on to it (TabInto).
 	pressing     ptr
@@ -1097,6 +1098,18 @@ func initSurfaceCallbacks() {
 			}
 			s.lastKey = gdkEventCopy(event)
 		}
+		// GDK3 sends repeated presses without a release. Track the hardware
+		// code before the IME can consume either edge, across editor changes.
+		code := field[uint16](event, 48)
+		repeat := kind == platform.KeyPressed && s.heldKeys[code]
+		if kind == platform.KeyReleased {
+			delete(s.heldKeys, code)
+		} else if code != 0 {
+			if s.heldKeys == nil {
+				s.heldKeys = make(map[uint16]bool)
+			}
+			s.heldKeys[code] = true
+		}
 		// Without a text input the key's character still comes as text,
 		// as WM_CHAR's does on Windows, for a view that sends it on
 		// (StrayText).
@@ -1139,7 +1152,7 @@ func initSurfaceCallbacks() {
 			s.pressing = event
 			defer func() { s.pressing = 0 }()
 		}
-		s.send(platform.SurfaceEvent{Kind: kind, Key: k, PhysicalKey: physical, Mods: mods})
+		s.send(platform.SurfaceEvent{Kind: kind, Key: k, PhysicalKey: physical, Mods: mods, Repeat: repeat})
 		return true
 	})
 	cbSurfaceFocusIn = purego.NewCallback(func(widget, event, data ptr) bool {
@@ -1153,6 +1166,7 @@ func initSurfaceCallbacks() {
 	})
 	cbSurfaceFocusOut = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil {
+			clear(s.heldKeys) // Releases outside this surface will not reach it.
 			gtkIMContextFocusOut(s.im)
 			s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 		}

@@ -9,6 +9,7 @@ import subprocess as sp
 import time
 import urllib.request
 import fcntl
+import select
 import socket
 import struct
 from contextlib import ExitStack
@@ -158,6 +159,74 @@ with ExitStack() as stack:
         key(0xff0d)
         a.expect(2, 'answered', ['A'], 5)
         wait('queue hidden', lambda: not panel())
+        focus(other)
+        c = client['Adapter'](stack, bundle / 'go', env)
+        a.send(
+            'tools/call',
+            {
+                'name': 'ask_human',
+                'arguments': {
+                    'title': 'Draft',
+                    'question': 'Type',
+                    'allow_free_text': True,
+                    'timeout_sec': 45,
+                },
+            },
+            5,
+        )
+        wid = wait('free text panel', panel)
+        focus(wid)
+        for ch in 'abc123':
+            key(ord(ch))
+
+        def width():
+            info = sp.check_output(['xwininfo', '-id', hex(wid)], env=env, text=True)
+            return re.search(r'Width: (\d+)', info)[1]
+
+        original = width()
+        for caller, label in [(b, 'Second'), (c, 'Third')]:
+            caller.ask(5, label, 45)
+            time.sleep(0.7)
+            current = C.c_ulong()
+            x.XGetInputFocus(display, C.byref(current), C.byref(C.c_int()))
+            assert current.value == wid and panel() == wid and original == width()
+        print('PASS three callers, same focused panel and width', flush=True)
+
+        def ctrl(code):
+            key(0xFFE3, up=False)
+            key(code)
+            key(0xFFE3, down=False)
+
+        key(0xFF09)
+        ctrl(0xFF53)
+        ctrl(ord('l'))
+        time.sleep(0.3)
+        ctrl(ord('l'))
+        time.sleep(0.3)
+        assert panel() == wid
+        key(ord('1'))
+        key(0xFF0D, up=False)
+        time.sleep(1.3)
+        key(0xFF0D, down=False)
+        b.expect(5, 'answered', ['Second'], 5)
+        # A valid draft must stay pending through B's auto-repeat and release.
+        assert (
+            not a.buffer and not select.select([a.proc.stdout], [], [], 0.5)[0]
+        ), 'held Enter submitted the draft'
+        print('PASS no held Enter bleed', flush=True)
+        key(0xFF0D)
+        response = a.receive(5, 4)
+        d = response['structuredContent']
+        assert (
+            d == json.loads(response['content'][0]['text'])
+            and d['status'] == 'answered'
+            and d['free_text'] == 'abc123'
+        ), d
+        print('PASS initial text focus, digits and draft restored', flush=True)
+        key(ord('1'))
+        key(0xFF0D)
+        c.expect(5, 'answered', ['Third'], 5)
+        wait('cleared three requests',lambda:not panel())
         gui.kill()
         gui.wait()
         wait('desktop exit revoked lease', lambda: not record.exists())
